@@ -111,17 +111,20 @@ using namespace Grid;
 
 // Q M for an mrhs preconditioner M.  GCR hands it residuals already in the
 // range of Q, so only the output needs projecting.  Times M and Q apart.
+// project false: M alone.
 template<class Field>
 class MrhsProjectedPreconditioner : public MrhsLinearFunction<Field> {
   SpanProjector<Field>      &_Q;
   MrhsLinearFunction<Field> &_M;
+  bool _project;
 public:
   RealD t_M = 0.0, t_Q = 0.0;   // us
-  MrhsProjectedPreconditioner(SpanProjector<Field> &Q, MrhsLinearFunction<Field> &M) : _Q(Q), _M(M) {};
+  MrhsProjectedPreconditioner(SpanProjector<Field> &Q, MrhsLinearFunction<Field> &M, bool project=true) : _Q(Q), _M(M), _project(project) {};
   void operator()(std::vector<Field> &in, std::vector<Field> &out) {
     t_M -= usecond();
     _M(in,out);
     t_M += usecond();
+    if ( !_project ) return;
     t_Q -= usecond();
     for(auto &f : out) _Q.Complement(f,f);
     t_Q += usecond();
@@ -130,14 +133,15 @@ public:
 
 // Q A, for a GCR whose directions are outputs of Q M: they are already in the
 // range of Q, where Q A = Q A Q, so the Q on the right is not applied.  Times A
-// and Q apart.
+// and Q apart.  project false: A alone.
 template<class Field>
 class RangeProjectedOperator : public LinearOperatorBase<Field> {
   SpanProjector<Field>      &_Q;
   LinearOperatorBase<Field> &_A;
+  bool _project;
 public:
   RealD t_A = 0.0, t_Q = 0.0;   // us
-  RangeProjectedOperator(SpanProjector<Field> &Q, LinearOperatorBase<Field> &A) : _Q(Q), _A(A) {};
+  RangeProjectedOperator(SpanProjector<Field> &Q, LinearOperatorBase<Field> &A, bool project=true) : _Q(Q), _A(A), _project(project) {};
   void OpDiag   (const Field &in, Field &out)                  { assert(0); }
   void OpDir    (const Field &in, Field &out,int dir,int disp) { assert(0); }
   void OpDirAll (const Field &in, std::vector<Field> &out)     { assert(0); }
@@ -145,6 +149,7 @@ public:
     t_A -= usecond();
     _A.Op(in,out);
     t_A += usecond();
+    if ( !_project ) return;
     t_Q -= usecond();
     _Q.Complement(out,out);
     t_Q += usecond();
@@ -236,7 +241,9 @@ int main (int argc, char ** argv)
   //   CorrIterations    Mode perturbative, CorrPrecon mg: >0 takes exactly that many MG
   //                     iterations (GCR steps, one V-cycle each, no restart) per batch,
   //                     and CorrTol and CorrMaxRestarts are not used; 0: they are
-  int TwinUpdate = 0, TwinBaseline = 0, TwinBaselineEvery = 1, SolveMGEvery = 1, CorrIterations = 0;
+  //   CorrProjectEnds   Mode perturbative, CorrPrecon mg: 1 solves A w = Q dA v with the plain
+  //                     A and V-cycle and applies Q to w once, after the solve; 0: (Q A Q) w = Q dA v
+  int TwinUpdate = 0, TwinBaseline = 0, TwinBaselineEvery = 1, SolveMGEvery = 1, CorrIterations = 0, CorrProjectEnds = 0;
   {
     std::string pfile("");
     if( GridCmdOptionExists(argv,argv+argc,"--hmc-params") )
@@ -257,7 +264,7 @@ int main (int argc, char ** argv)
       if ( RD.push("QuenchedHMCDriver") ) {
         std::vector<std::pair<std::string,int *> > optional({{"TwinUpdate",&TwinUpdate},{"TwinBaseline",&TwinBaseline},
                                                              {"TwinBaselineEvery",&TwinBaselineEvery},{"SolveMGEvery",&SolveMGEvery},
-                                                             {"CorrIterations",&CorrIterations}});
+                                                             {"CorrIterations",&CorrIterations},{"CorrProjectEnds",&CorrProjectEnds}});
         for(auto &o : optional) if ( RD.push(o.first) ) { RD.pop(); read(RD,o.first,*o.second); }
         RD.pop();
       }
@@ -284,12 +291,13 @@ int main (int argc, char ** argv)
     GRID_ASSERT( !TwinBaseline || (TwinUpdate && TwinBaseline<=NBASIS && TwinBaselineEvery>=1) );
     GRID_ASSERT( SolveMGEvery>=1 );
     GRID_ASSERT( CorrIterations>=0 && (!CorrIterations || (P.Mode=="perturbative" && P.CorrPrecon=="mg")) );
+    GRID_ASSERT( CorrProjectEnds==0 || (CorrProjectEnds==1 && P.Mode=="perturbative" && P.CorrPrecon=="mg") );
     std::cout << GridLogMessage << "QuenchedHMCDriver parameters ("
               << (pfile.length() ? pfile : std::string("defaults")) << "):" << std::endl;
     std::cout << P << std::endl;
     std::cout << GridLogMessage << "QHMC-PARAMS-OPTIONAL TwinUpdate " << TwinUpdate << " TwinBaseline " << TwinBaseline
               << " TwinBaselineEvery " << TwinBaselineEvery << " SolveMGEvery " << SolveMGEvery
-              << " CorrIterations " << CorrIterations << std::endl;
+              << " CorrIterations " << CorrIterations << " CorrProjectEnds " << CorrProjectEnds << std::endl;
   }
 
   Coordinate latt = GridDefaultLatt();
@@ -854,8 +862,8 @@ int main (int argc, char ** argv)
       RealD t_batch = -usecond();
       RealD batch_steps = 0.0;
       if ( P.CorrPrecon=="mg" ) {
-        MrhsProjectedPreconditioner<LatticeFermionD> QM(Q,Solver->ThreeLevelPrecon);
-        RangeProjectedOperator<LatticeFermionD> QA(Q,Acorr);
+        MrhsProjectedPreconditioner<LatticeFermionD> QM(Q,Solver->ThreeLevelPrecon,!CorrProjectEnds);
+        RangeProjectedOperator<LatticeFermionD> QA(Q,Acorr,!CorrProjectEnds);
         MrhsPGCRNonHermitian<LatticeFermionD> GCR(CorrIterations ? 0.0 : P.CorrTol,CorrIterations ? 1 : P.CorrMaxRestarts,
                                                   QA,QM,P.MultiGrid.Outer.Mmax,CorrIterations ? CorrIterations : P.MultiGrid.Outer.Nstep);
         GCR.Name("Fcorrect");
@@ -873,6 +881,26 @@ int main (int argc, char ** argv)
         }
       }
       t_batch = (t_batch+usecond())/1.0e6;
+      // CorrProjectEnds: the residual of the solve as run, |Q dA v - A w| / |Q dA v|, and
+      // |w|/|v| with the part in the span; then Q w, timed with the solve
+      RealD rsolve = 0.0, wfull = 0.0;
+      if ( CorrProjectEnds ) {
+        t_corr_resid -= usecond();
+        RealD bsolve = 0.0;
+        for(int r=0;r<P.CorrNrhs;r++){
+          (old ? PVdagMLast : PVdagM).Op(w[r],Aold);   // not counted
+          Aold = rhs[r] - Aold;
+          rsolve += norm2(Aold); bsolve += norm2(rhs[r]);
+          wfull  += std::sqrt(norm2(w[r])/norm2(vold[r]))/P.CorrNrhs;
+        }
+        rsolve = std::sqrt(rsolve/bsolve);
+        t_corr_resid += usecond();
+        RealD t_end = -usecond();
+        for(int r=0;r<P.CorrNrhs;r++) Q.Complement(w[r],w[r]);
+        t_end += usecond();
+        t_QM += t_end;
+        t_batch += t_end/1.0e6;
+      }
       t_gcr += t_batch;
       steps += batch_steps*P.CorrNrhs/NBASIS;
       // The true residual of each correction solve, |Q dA v - Q A Q w| / |Q dA v|
@@ -899,13 +927,16 @@ int main (int argc, char ** argv)
       std::cout << GridLogMessage << "QHMC-CORRECT traj " << traj << " step " << step << " first " << b0
                 << " steps " << batch_steps << " seconds " << t_batch << " wratio " << wratio
                 << " resid " << std::sqrt(rbatch/bbatch) << " rhs_norm2 " << bbatch
+                << " solve_resid " << (CorrProjectEnds ? rsolve : std::sqrt(rbatch/bbatch))
+                << " wfull " << (CorrProjectEnds ? wfull : wratio)
                 << " free_solver_MB " << mem_solver << " free_batch_MB " << FreeDeviceMB() << std::endl;
     }
     std::cout << GridLogMessage << "QHMC-UPDATE-RESID traj " << traj << " step " << step << " iterations " << steps
               << " resid " << std::sqrt(rsum/bsum) << " max " << *std::max_element(resid.begin(),resid.end())
               << " list " << BasisList(resid) << std::endl;
     // Seconds summed over the batches.  rhs: Q and its Gram, and Q dA v; gcr: the solves,
-    // of which vcycle, operator (A) and the Q after each are timed; other: the rest of the GCR
+    // of which vcycle, operator (A) and the Q after each are timed (CorrProjectEnds: q_precon
+    // is the one Q on w); other: the rest of the GCR
     if ( P.CorrPrecon=="mg" )
       std::cout << GridLogMessage << "QHMC-UPDATE-TIME traj " << traj << " step " << step << " iterations " << steps
                 << " rhs " << t_rhs/1.0e6 << " gcr " << t_gcr << " vcycle " << t_M/1.0e6 << " operator " << t_A/1.0e6
