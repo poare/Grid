@@ -110,17 +110,48 @@ using namespace std;
 using namespace Grid;
 
 // Q M for an mrhs preconditioner M.  GCR hands it residuals already in the
-// range of Q, so only the output needs projecting.
+// range of Q, so only the output needs projecting.  Times M and Q apart.
 template<class Field>
 class MrhsProjectedPreconditioner : public MrhsLinearFunction<Field> {
   SpanProjector<Field>      &_Q;
   MrhsLinearFunction<Field> &_M;
 public:
+  RealD t_M = 0.0, t_Q = 0.0;   // us
   MrhsProjectedPreconditioner(SpanProjector<Field> &Q, MrhsLinearFunction<Field> &M) : _Q(Q), _M(M) {};
   void operator()(std::vector<Field> &in, std::vector<Field> &out) {
+    t_M -= usecond();
     _M(in,out);
+    t_M += usecond();
+    t_Q -= usecond();
     for(auto &f : out) _Q.Complement(f,f);
+    t_Q += usecond();
   }
+};
+
+// Q A, for a GCR whose directions are outputs of Q M: they are already in the
+// range of Q, where Q A = Q A Q, so the Q on the right is not applied.  Times A
+// and Q apart.
+template<class Field>
+class RangeProjectedOperator : public LinearOperatorBase<Field> {
+  SpanProjector<Field>      &_Q;
+  LinearOperatorBase<Field> &_A;
+public:
+  RealD t_A = 0.0, t_Q = 0.0;   // us
+  RangeProjectedOperator(SpanProjector<Field> &Q, LinearOperatorBase<Field> &A) : _Q(Q), _A(A) {};
+  void OpDiag   (const Field &in, Field &out)                  { assert(0); }
+  void OpDir    (const Field &in, Field &out,int dir,int disp) { assert(0); }
+  void OpDirAll (const Field &in, std::vector<Field> &out)     { assert(0); }
+  void Op(const Field &in, Field &out) {
+    t_A -= usecond();
+    _A.Op(in,out);
+    t_A += usecond();
+    t_Q -= usecond();
+    _Q.Complement(out,out);
+    t_Q += usecond();
+  }
+  void AdjOp(const Field &in, Field &out)  { assert(0); }
+  void HermOp(const Field &in, Field &out) { assert(0); }
+  void HermOpAndNorm(const Field &in, Field &out,RealD &n1,RealD &n2) { assert(0); }
 };
 
 #ifndef NBASIS
@@ -795,6 +826,7 @@ int main (int argc, char ** argv)
       else       Solver.reset(new PVdagMMultiGridSolver<MobiusFermionD,MobiusFermionF,Coarsening_t>(Ddwf,Dpv,DdwfF,DpvF,Coarsening,P.MultiGrid,P.CorrNrhs));
     }
     RealD mem_solver = FreeDeviceMB();
+    RealD t_rhs = 0.0, t_M = 0.0, t_A = 0.0, t_QM = 0.0, t_QA = 0.0, t_gcr = 0.0;   // QHMC-UPDATE-TIME
 
     // No copy of the old basis (60 fine fields): Q is rebuilt from the current
     // V for each batch, so later batches project off a span in which earlier
@@ -807,6 +839,7 @@ int main (int argc, char ** argv)
     RealD rsum = 0.0, bsum = 0.0;
     t_corr_resid = 0.0;
     for(int b0=0;b0<NBASIS;b0+=P.CorrNrhs){
+      t_rhs -= usecond();
       SpanProjector<LatticeFermionD> Q(V);
       GRID_ASSERT( Q.Ok() );
       ProjectedLinearOperator<LatticeFermionD> QAQ(Q,Acorr);
@@ -817,16 +850,19 @@ int main (int argc, char ** argv)
         rhs[r] = rhs[r] - Aold;
         Q.Complement(rhs[r],rhs[r]);
       }
+      t_rhs += usecond();
       RealD t_batch = -usecond();
       RealD batch_steps = 0.0;
       if ( P.CorrPrecon=="mg" ) {
         MrhsProjectedPreconditioner<LatticeFermionD> QM(Q,Solver->ThreeLevelPrecon);
+        RangeProjectedOperator<LatticeFermionD> QA(Q,Acorr);
         MrhsPGCRNonHermitian<LatticeFermionD> GCR(CorrIterations ? 0.0 : P.CorrTol,CorrIterations ? 1 : P.CorrMaxRestarts,
-                                                  QAQ,QM,P.MultiGrid.Outer.Mmax,CorrIterations ? CorrIterations : P.MultiGrid.Outer.Nstep);
+                                                  QA,QM,P.MultiGrid.Outer.Mmax,CorrIterations ? CorrIterations : P.MultiGrid.Outer.Nstep);
         GCR.Name("Fcorrect");
         GCR.SetZeroGuess(1);
         GCR(rhs,w);
         batch_steps = GCR.steps;
+        t_M += QM.t_M; t_QM += QM.t_Q; t_A += QA.t_A; t_QA += QA.t_Q;
       } else {
         TrivialPrecon<LatticeFermionD> simple;
         PrecGeneralisedConjugateResidualNonHermitian<LatticeFermionD> GCR(P.CorrTol,P.CorrMaxRestarts,QAQ,simple,P.CorrKrylovNstep,P.CorrKrylovNstep);
@@ -837,6 +873,7 @@ int main (int argc, char ** argv)
         }
       }
       t_batch = (t_batch+usecond())/1.0e6;
+      t_gcr += t_batch;
       steps += batch_steps*P.CorrNrhs/NBASIS;
       // The true residual of each correction solve, |Q dA v - Q A Q w| / |Q dA v|
       t_corr_resid -= usecond();
@@ -867,6 +904,13 @@ int main (int argc, char ** argv)
     std::cout << GridLogMessage << "QHMC-UPDATE-RESID traj " << traj << " step " << step << " iterations " << steps
               << " resid " << std::sqrt(rsum/bsum) << " max " << *std::max_element(resid.begin(),resid.end())
               << " list " << BasisList(resid) << std::endl;
+    // Seconds summed over the batches.  rhs: Q and its Gram, and Q dA v; gcr: the solves,
+    // of which vcycle, operator (A) and the Q after each are timed; other: the rest of the GCR
+    if ( P.CorrPrecon=="mg" )
+      std::cout << GridLogMessage << "QHMC-UPDATE-TIME traj " << traj << " step " << step << " iterations " << steps
+                << " rhs " << t_rhs/1.0e6 << " gcr " << t_gcr << " vcycle " << t_M/1.0e6 << " operator " << t_A/1.0e6
+                << " q_precon " << t_QM/1.0e6 << " q_operator " << t_QA/1.0e6
+                << " other " << t_gcr-(t_M+t_A+t_QM+t_QA)/1.0e6 << std::endl;
     return steps;
   };
   auto SolveAtU = [&](int traj,int step,RealD t_MD)
