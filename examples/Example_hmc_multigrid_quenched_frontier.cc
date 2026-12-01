@@ -202,7 +202,10 @@ int main (int argc, char ** argv)
   //   TwinBaselineEvery TwinBaseline: at steps with step%TwinBaselineEvery==0
   //   SolveMGEvery      the MG solve at steps with step%SolveMGEvery==0 only; the update,
   //                     rebuild and diagnostics still run at every SolveEvery step
-  int TwinUpdate = 0, TwinBaseline = 0, TwinBaselineEvery = 1, SolveMGEvery = 1;
+  //   CorrIterations    Mode perturbative, CorrPrecon mg: >0 takes exactly that many MG
+  //                     iterations (GCR steps, one V-cycle each, no restart) per batch,
+  //                     and CorrTol and CorrMaxRestarts are not used; 0: they are
+  int TwinUpdate = 0, TwinBaseline = 0, TwinBaselineEvery = 1, SolveMGEvery = 1, CorrIterations = 0;
   {
     std::string pfile("");
     if( GridCmdOptionExists(argv,argv+argc,"--hmc-params") )
@@ -222,7 +225,8 @@ int main (int argc, char ** argv)
       read(RD, "QuenchedHMCDriver", P);
       if ( RD.push("QuenchedHMCDriver") ) {
         std::vector<std::pair<std::string,int *> > optional({{"TwinUpdate",&TwinUpdate},{"TwinBaseline",&TwinBaseline},
-                                                             {"TwinBaselineEvery",&TwinBaselineEvery},{"SolveMGEvery",&SolveMGEvery}});
+                                                             {"TwinBaselineEvery",&TwinBaselineEvery},{"SolveMGEvery",&SolveMGEvery},
+                                                             {"CorrIterations",&CorrIterations}});
         for(auto &o : optional) if ( RD.push(o.first) ) { RD.pop(); read(RD,o.first,*o.second); }
         RD.pop();
       }
@@ -248,11 +252,13 @@ int main (int argc, char ** argv)
     GRID_ASSERT( !TwinUpdate || (P.Mode=="refresh" && P.RefreshKick>0.0 && P.DiagReference==2 && !P.RefreshOrthonormalise) );
     GRID_ASSERT( !TwinBaseline || (TwinUpdate && TwinBaseline<=NBASIS && TwinBaselineEvery>=1) );
     GRID_ASSERT( SolveMGEvery>=1 );
+    GRID_ASSERT( CorrIterations>=0 && (!CorrIterations || (P.Mode=="perturbative" && P.CorrPrecon=="mg")) );
     std::cout << GridLogMessage << "QuenchedHMCDriver parameters ("
               << (pfile.length() ? pfile : std::string("defaults")) << "):" << std::endl;
     std::cout << P << std::endl;
     std::cout << GridLogMessage << "QHMC-PARAMS-OPTIONAL TwinUpdate " << TwinUpdate << " TwinBaseline " << TwinBaseline
-              << " TwinBaselineEvery " << TwinBaselineEvery << " SolveMGEvery " << SolveMGEvery << std::endl;
+              << " TwinBaselineEvery " << TwinBaselineEvery << " SolveMGEvery " << SolveMGEvery
+              << " CorrIterations " << CorrIterations << std::endl;
   }
 
   Coordinate latt = GridDefaultLatt();
@@ -762,7 +768,9 @@ int main (int argc, char ** argv)
 
   // One first-order update of the basis, at the operators already imported;
   // the coarse operators are still those of the last update.  Returns the mean
-  // outer steps per batch.
+  // outer steps per batch.  t_corr_resid: the time of the residuals it logs,
+  // kept out of update_seconds.
+  RealD t_corr_resid = 0.0;
   auto PerturbativeBasisUpdate = [&](int traj,int step) -> RealD
   {
     std::vector<LatticeFermionD> &V = Coarsening.rawNull;
@@ -795,6 +803,9 @@ int main (int argc, char ** argv)
     std::vector<LatticeFermionD> rhs(P.CorrNrhs,FGrid), w(P.CorrNrhs,FGrid), vold(P.CorrNrhs,FGrid);
     LatticeFermionD Aold(FGrid);
     RealD steps = 0.0;
+    std::vector<RealD> resid(NBASIS);
+    RealD rsum = 0.0, bsum = 0.0;
+    t_corr_resid = 0.0;
     for(int b0=0;b0<NBASIS;b0+=P.CorrNrhs){
       SpanProjector<LatticeFermionD> Q(V);
       GRID_ASSERT( Q.Ok() );
@@ -810,7 +821,8 @@ int main (int argc, char ** argv)
       RealD batch_steps = 0.0;
       if ( P.CorrPrecon=="mg" ) {
         MrhsProjectedPreconditioner<LatticeFermionD> QM(Q,Solver->ThreeLevelPrecon);
-        MrhsPGCRNonHermitian<LatticeFermionD> GCR(P.CorrTol,P.CorrMaxRestarts,QAQ,QM,P.MultiGrid.Outer.Mmax,P.MultiGrid.Outer.Nstep);
+        MrhsPGCRNonHermitian<LatticeFermionD> GCR(CorrIterations ? 0.0 : P.CorrTol,CorrIterations ? 1 : P.CorrMaxRestarts,
+                                                  QAQ,QM,P.MultiGrid.Outer.Mmax,CorrIterations ? CorrIterations : P.MultiGrid.Outer.Nstep);
         GCR.Name("Fcorrect");
         GCR.SetZeroGuess(1);
         GCR(rhs,w);
@@ -826,6 +838,21 @@ int main (int argc, char ** argv)
       }
       t_batch = (t_batch+usecond())/1.0e6;
       steps += batch_steps*P.CorrNrhs/NBASIS;
+      // The true residual of each correction solve, |Q dA v - Q A Q w| / |Q dA v|
+      t_corr_resid -= usecond();
+      RealD rbatch = 0.0, bbatch = 0.0;
+      {
+        ProjectedLinearOperator<LatticeFermionD> QAQcheck(Q,old ? PVdagMLast : PVdagM);   // not counted
+        for(int r=0;r<P.CorrNrhs;r++){
+          QAQcheck.Op(w[r],Aold);
+          Aold = rhs[r] - Aold;
+          RealD rr = norm2(Aold), bb = norm2(rhs[r]);
+          resid[b0+r] = std::sqrt(rr/bb);
+          rbatch += rr; bbatch += bb;
+        }
+      }
+      rsum += rbatch; bsum += bbatch;
+      t_corr_resid += usecond();
       RealD wratio = 0.0;
       for(int r=0;r<P.CorrNrhs;r++){
         wratio += std::sqrt(norm2(w[r])/norm2(vold[r]))/P.CorrNrhs;
@@ -834,8 +861,12 @@ int main (int argc, char ** argv)
       }
       std::cout << GridLogMessage << "QHMC-CORRECT traj " << traj << " step " << step << " first " << b0
                 << " steps " << batch_steps << " seconds " << t_batch << " wratio " << wratio
+                << " resid " << std::sqrt(rbatch/bbatch) << " rhs_norm2 " << bbatch
                 << " free_solver_MB " << mem_solver << " free_batch_MB " << FreeDeviceMB() << std::endl;
     }
+    std::cout << GridLogMessage << "QHMC-UPDATE-RESID traj " << traj << " step " << step << " iterations " << steps
+              << " resid " << std::sqrt(rsum/bsum) << " max " << *std::max_element(resid.begin(),resid.end())
+              << " list " << BasisList(resid) << std::endl;
     return steps;
   };
   auto SolveAtU = [&](int traj,int step,RealD t_MD)
@@ -995,6 +1026,7 @@ int main (int argc, char ** argv)
         t_update -= t_overlap;
       } else {
         update_steps = PerturbativeBasisUpdate(traj,step);
+        t_update -= t_corr_resid;
       }
       t_update = (t_update+usecond())/1.0e6;
       mv_update = counter.Get("update") - m0;
