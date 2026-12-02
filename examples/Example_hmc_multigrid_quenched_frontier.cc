@@ -861,6 +861,7 @@ int main (int argc, char ** argv)
     LatticeFermionD Aold(FGrid);
     RealD steps = 0.0;
     std::vector<RealD> resid(NBASIS);
+    std::vector<RealD> outside(NBASIS);   // |(1-PP^dag) w| / |w|, P the blocked basis of the last rebuild
     RealD rsum = 0.0, bsum = 0.0;
     t_corr_resid = 0.0;
     for(int b0=0;b0<NBASIS;b0+=P.CorrNrhs){
@@ -934,6 +935,13 @@ int main (int argc, char ** argv)
         }
       }
       rsum += rbatch; bsum += bbatch;
+      // The part of each final w outside ran(P): only this part moves the coarse space
+      {
+        std::vector<RealD> loc, glob;
+        BasisRepresentation<LatticeFermionD,Coarsening_t::CoarseVector>(Coarsening.MrhsProjectorL1,Q,FGrid,CGrids.Coarse5d,
+                                                                         w,P.CorrNrhs,loc,glob);
+        for(int r=0;r<P.CorrNrhs;r++) outside[b0+r] = loc[r];
+      }
       t_corr_resid += usecond();
       RealD wratio = 0.0;
       for(int r=0;r<P.CorrNrhs;r++){
@@ -950,7 +958,8 @@ int main (int argc, char ** argv)
     }
     std::cout << GridLogMessage << "QHMC-UPDATE-RESID traj " << traj << " step " << step << " iterations " << steps
               << " resid " << std::sqrt(rsum/bsum) << " max " << *std::max_element(resid.begin(),resid.end())
-              << " list " << BasisList(resid) << std::endl;
+              << " list " << BasisList(resid) << BasisStat("outside",outside)
+              << " outside_list " << BasisList(outside) << std::endl;
     // Seconds summed over the batches.  rhs: Q and its Gram, and Q dA v; gcr: the solves,
     // of which vcycle, operator (A) and the Q after each are timed (CorrProjectEnds: q_precon
     // is the one Q on w); other: the rest of the GCR
