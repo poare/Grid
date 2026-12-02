@@ -74,6 +74,16 @@ Author: Patrick Oare
 //                    CorrRecoarsen 1 (CorrOperator new only): the coarse
 //                    operators are rebuilt on the current basis at U before
 //                    the V-cycle is built, so it is consistent with A(U).
+//   Mode vcycle      one V-cycle per basis vector at every MD step, v -> M v / |M v|,
+//                    M the three-level V-cycle (an approximate A^{-1}): one step
+//                    of inverse iteration with the set-up MG, as Luscher's
+//                    one-step update.  Reordered so one rebuild serves both: at
+//                    each step the coarse operators are rebuilt at U on the
+//                    basis from the last step, the force solve runs on them, and
+//                    then that same MG, now entirely at U, updates the basis in
+//                    batches of CorrNrhs.  So the solve at step n uses the basis
+//                    updated at step n-1, and update_seconds on step n's
+//                    QHMC-SOLVE line is the update made after its solve.
 //   Mode control     no MG (RunMultiGrid 0): the same system PV^dag M x = b
 //                    at U by Krylov.  PV^dag y = b by CG on PV^dag PV (y = PV z),
 //                    then M x = y by red-black CG to Outer.Tol on the Schur
@@ -270,10 +280,10 @@ int main (int argc, char ** argv)
       }
     }
     CheckValidity(P.MultiGrid);
-    GRID_ASSERT( P.Mode=="none" || P.Mode=="frozen" || P.Mode=="recoarsen" || P.Mode=="refresh" || P.Mode=="perturbative" || P.Mode=="control" );
+    GRID_ASSERT( P.Mode=="none" || P.Mode=="frozen" || P.Mode=="recoarsen" || P.Mode=="refresh" || P.Mode=="perturbative" || P.Mode=="vcycle" || P.Mode=="control" );
     GRID_ASSERT( P.Mode=="none" || P.Mode=="control" || P.RunMultiGrid );
-    GRID_ASSERT( (P.Mode!="recoarsen" && P.Mode!="refresh" && P.Mode!="perturbative") || P.MultiGrid.Setup.RetainSubspace );
-    GRID_ASSERT( P.Mode!="perturbative" || NBASIS%P.CorrNrhs==0 );
+    GRID_ASSERT( (P.Mode!="recoarsen" && P.Mode!="refresh" && P.Mode!="perturbative" && P.Mode!="vcycle") || P.MultiGrid.Setup.RetainSubspace );
+    GRID_ASSERT( (P.Mode!="perturbative" && P.Mode!="vcycle") || NBASIS%P.CorrNrhs==0 );
     GRID_ASSERT( P.CorrPrecon=="mg" || P.CorrPrecon=="none" );
     GRID_ASSERT( P.CorrOperator=="new" || P.CorrOperator=="old" );
     GRID_ASSERT( !P.CorrRecoarsen || P.CorrOperator=="new" );
@@ -788,7 +798,8 @@ int main (int argc, char ** argv)
   std::vector<LatticeFermionD> mdsrc(P.Mode=="none" ? 0 : P.Nrhs,FGrid);
   std::vector<LatticeFermionD> mdsol(P.Mode=="none" ? 0 : P.Nrhs,FGrid);
   const bool updates  = ( P.Mode=="refresh" || P.Mode=="perturbative" );
-  const bool rebuilds = ( P.Mode=="recoarsen" || updates );
+  const bool vcycle   = ( P.Mode=="vcycle" );      // updates after the solve, not before the rebuild
+  const bool rebuilds = ( P.Mode=="recoarsen" || updates || vcycle );
 
   // Free device memory in MB on the emptiest rank, so growth shows in the log
   // before an allocation fails.  For the QHMC-MEM line of each solve.
@@ -810,6 +821,12 @@ int main (int argc, char ** argv)
   // outer steps per batch.  t_corr_resid: the time of the residuals it logs,
   // kept out of update_seconds.
   RealD t_corr_resid = 0.0;
+  auto VcycleParts = [](auto &M) -> std::string {   // the V-cycle's parts, in s, summed over its calls
+    std::stringstream s;
+    s << " vc_calls " << M.Calls << " vc_fine " << M.TimeFine/1.0e6 << " vc_project " << M.TimeProject/1.0e6
+      << " vc_coarse " << M.TimeCoarse/1.0e6 << " vc_promote " << M.TimePromote/1.0e6 << " vc_smooth " << M.TimeSmooth/1.0e6;
+    return s.str();
+  };
   auto PerturbativeBasisUpdate = [&](int traj,int step) -> RealD
   {
     std::vector<LatticeFermionD> &V = Coarsening.rawNull;
@@ -835,12 +852,6 @@ int main (int argc, char ** argv)
     }
     RealD mem_solver = FreeDeviceMB();
     RealD t_rhs = 0.0, t_M = 0.0, t_A = 0.0, t_QM = 0.0, t_QA = 0.0, t_gcr = 0.0;   // QHMC-UPDATE-TIME
-    auto VcycleParts = [](auto &M) -> std::string {   // the V-cycle's parts, in s, summed over its calls
-      std::stringstream s;
-      s << " vc_calls " << M.Calls << " vc_fine " << M.TimeFine/1.0e6 << " vc_project " << M.TimeProject/1.0e6
-        << " vc_coarse " << M.TimeCoarse/1.0e6 << " vc_promote " << M.TimePromote/1.0e6 << " vc_smooth " << M.TimeSmooth/1.0e6;
-      return s.str();
-    };
 
     // No copy of the old basis (60 fine fields): Q is rebuilt from the current
     // V for each batch, so later batches project off a span in which earlier
@@ -1177,6 +1188,23 @@ int main (int argc, char ** argv)
       }
       t_solve = (t_solve+usecond())/1.0e6;
     }
+    // Mode vcycle: one V-cycle per basis vector with the MG just used, at U, for the next step
+    if ( vcycle ) {
+      t_update = -usecond();
+      PVdagMMultiGridSolver<MobiusFermionD,MobiusFermionF,Coarsening_t> VSolver(Ddwf,Dpv,DdwfF,DpvF,Coarsening,P.MultiGrid,P.CorrNrhs);
+      std::vector<LatticeFermionD> &V = Coarsening.rawNull;
+      std::vector<LatticeFermionD> in(P.CorrNrhs,FGrid), out(P.CorrNrhs,FGrid);
+      for(int b0=0;b0<NBASIS;b0+=P.CorrNrhs){
+        for(int r=0;r<P.CorrNrhs;r++) in[r] = V[b0+r];
+        VSolver.ThreeLevelPrecon(in,out);
+        for(int r=0;r<P.CorrNrhs;r++) V[b0+r] = out[r]*std::pow(norm2(out[r]),-0.5);
+      }
+      t_update = (t_update+usecond())/1.0e6;
+      update_steps = 1.0;
+      DiagBasisVersion++;
+      std::cout << GridLogMessage << "QHMC-VCYCLE-UPDATE traj " << traj << " step " << step
+                << " seconds " << t_update << VcycleParts(VSolver.ThreeLevelPrecon) << std::endl;
+    }
     RealD mem_solve = FreeDeviceMB();
     std::cout << GridLogMessage << "QHMC-SOLVE traj " << traj << " step " << step << " t_MD " << t_MD
               << " import_seconds " << t_import << " rebuild_seconds " << t_rebuild
@@ -1236,7 +1264,7 @@ int main (int argc, char ** argv)
       LatticeGaugeField Ustart = Umu;
       const bool solves = SolvesIn(t);
       std::vector<LatticeFermionD> Vstart;
-      if ( updates && P.Ntraj>1 ) Vstart = Coarsening.rawNull;
+      if ( (updates || vcycle) && P.Ntraj>1 ) Vstart = Coarsening.rawNull;
       if ( P.Mode=="perturbative" ) ImportLast();
       if ( solves ) for(int r=0;r<P.Nrhs;r++) gaussian(RNG5,mdsrc[r]);
       RealD t_traj = -usecond();
