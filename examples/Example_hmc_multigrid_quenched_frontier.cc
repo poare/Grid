@@ -835,6 +835,12 @@ int main (int argc, char ** argv)
     }
     RealD mem_solver = FreeDeviceMB();
     RealD t_rhs = 0.0, t_M = 0.0, t_A = 0.0, t_QM = 0.0, t_QA = 0.0, t_gcr = 0.0;   // QHMC-UPDATE-TIME
+    auto VcycleParts = [](auto &M) -> std::string {   // the V-cycle's parts, in s, summed over its calls
+      std::stringstream s;
+      s << " vc_calls " << M.Calls << " vc_fine " << M.TimeFine/1.0e6 << " vc_project " << M.TimeProject/1.0e6
+        << " vc_coarse " << M.TimeCoarse/1.0e6 << " vc_promote " << M.TimePromote/1.0e6 << " vc_smooth " << M.TimeSmooth/1.0e6;
+      return s.str();
+    };
 
     // No copy of the old basis (60 fine fields): Q is rebuilt from the current
     // V for each batch, so later batches project off a span in which earlier
@@ -941,7 +947,8 @@ int main (int argc, char ** argv)
       std::cout << GridLogMessage << "QHMC-UPDATE-TIME traj " << traj << " step " << step << " iterations " << steps
                 << " rhs " << t_rhs/1.0e6 << " gcr " << t_gcr << " vcycle " << t_M/1.0e6 << " operator " << t_A/1.0e6
                 << " q_precon " << t_QM/1.0e6 << " q_operator " << t_QA/1.0e6
-                << " other " << t_gcr-(t_M+t_A+t_QM+t_QA)/1.0e6 << std::endl;
+                << " other " << t_gcr-(t_M+t_A+t_QM+t_QA)/1.0e6
+                << VcycleParts(Solver->ThreeLevelPrecon) << std::endl;
     return steps;
   };
   auto SolveAtU = [&](int traj,int step,RealD t_MD)
@@ -1161,6 +1168,12 @@ int main (int argc, char ** argv)
       if ( mgsolve ) {
         for(int r=0;r<P.Nrhs;r++) mdsol[r]=Zero();
         Solver.Solve(mdsrc,mdsol);
+        // The force solve's V-cycles by part, in s (fp64 and fp32 fine level; only one is used)
+        auto &V64 = Solver.ThreeLevelPrecon; auto &V32 = Solver.ThreeLevelPreconF;
+        std::cout << GridLogMessage << "QHMC-SOLVE-VCYCLE traj " << traj << " step " << step
+                  << " vc_calls " << V64.Calls+V32.Calls << " vc_fine " << (V64.TimeFine+V32.TimeFine)/1.0e6
+                  << " vc_project " << (V64.TimeProject+V32.TimeProject)/1.0e6 << " vc_coarse " << (V64.TimeCoarse+V32.TimeCoarse)/1.0e6
+                  << " vc_promote " << (V64.TimePromote+V32.TimePromote)/1.0e6 << " vc_smooth " << (V64.TimeSmooth+V32.TimeSmooth)/1.0e6 << std::endl;
       }
       t_solve = (t_solve+usecond())/1.0e6;
     }

@@ -328,6 +328,10 @@ public:
   GridBase *_CoarseGrid, *_CoarseGridMrhs;
   std::function<void(int)> SetSloppy = [](int){};
   int SloppyComms = 0;                 // value passed to SetSloppy on entry
+  // Wall time of each part, in us, summed over calls; usecond, so they do not
+  // depend on TIMERS_ON.  Fine: the two fine-operator residuals.
+  RealD TimeFine = 0.0, TimeProject = 0.0, TimeCoarse = 0.0, TimePromote = 0.0, TimeSmooth = 0.0;
+  uint64_t Calls = 0;
 
   MrhsTwoLevelMG(LinearOperatorBase<FineField> &FineOp, FineSmoother &Post,
                  Projector_t &Projector, LinearFunction<CoarseVector> &CoarseSolve,
@@ -338,6 +342,7 @@ public:
   virtual void operator()(std::vector<FineField> &in, std::vector<FineField> &out)
   {
     GRID_TRACE("MGVcycle");
+    Calls++;
     SetSloppy(SloppyComms);
     int nrhs=in.size(); GridBase *fgrid=in[0].Grid();
     std::vector<FineField> vec1(nrhs,fgrid),vec2(nrhs,fgrid);
@@ -345,33 +350,45 @@ public:
     // and the copy folds into the add that lands the coarse correction.
     {
       GRID_TRACE("MGFineResidual");
+      TimeFine -= usecond();
       for(int r=0;r<nrhs;r++){ _FineOperator.Op(in[r],vec1[r]); sub(vec1[r],in[r],vec1[r]); }
+      TimeFine += usecond();
     }
     // fine vector -> D+1 coarse, via the mixed blockProject
     CoarseVector CsrcMrhs(_CoarseGridMrhs), CsolMrhs(_CoarseGridMrhs);
     {
       GRID_TRACE("MGProject");
+      TimeProject -= usecond();
       _Projector.blockProject(vec1,CsrcMrhs);
+      TimeProject += usecond();
     }
     CsolMrhs=Zero();
     {
       GRID_TRACE("MGCoarseSolve");
+      TimeCoarse -= usecond();
       _CoarseSolve(CsrcMrhs,CsolMrhs);
+      TimeCoarse += usecond();
     }
     {
       GRID_TRACE("MGPromote");
+      TimePromote -= usecond();
       _Projector.blockPromote(vec1,CsolMrhs);
       for(int r=0;r<nrhs;r++) add(out[r],in[r],vec1[r]);
+      TimePromote += usecond();
     }
     {
       GRID_TRACE("MGFineResidual2");
+      TimeFine -= usecond();
       for(int r=0;r<nrhs;r++){ _FineOperator.Op(out[r],vec1[r]); sub(vec1[r],in[r],vec1[r]); }
+      TimeFine += usecond();
     }
     {
       GRID_TRACE("MGPostSmooth");
+      TimeSmooth -= usecond();
       for(int r=0;r<nrhs;r++){
         _PostSmoother(vec1[r],vec2[r]); add(out[r],out[r],vec2[r]);
       }
+      TimeSmooth += usecond();
     }
     SetSloppy(0);
   }
