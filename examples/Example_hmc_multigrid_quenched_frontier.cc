@@ -252,7 +252,9 @@ int main (int argc, char ** argv)
   //                     iterations (GCR steps, one V-cycle each, no restart) per batch,
   //                     and CorrTol and CorrMaxRestarts are not used; 0: they are
   //   CorrProjectEnds   Mode perturbative, CorrPrecon mg: 1 solves A w = Q dA v with the plain
-  //                     A and V-cycle and applies Q to w once, after the solve; 0: (Q A Q) w = Q dA v
+  //                     A and V-cycle and applies Q to w once, after the solve; 0: (Q A Q) w = Q dA v;
+  //                     2: A w = dA v and v -> v - w with no projection anywhere (the
+  //                     unprojected first-order update, a control for the projection)
   int TwinUpdate = 0, TwinBaseline = 0, TwinBaselineEvery = 1, SolveMGEvery = 1, CorrIterations = 0, CorrProjectEnds = 0;
   {
     std::string pfile("");
@@ -301,7 +303,7 @@ int main (int argc, char ** argv)
     GRID_ASSERT( !TwinBaseline || (TwinUpdate && TwinBaseline<=NBASIS && TwinBaselineEvery>=1) );
     GRID_ASSERT( SolveMGEvery>=1 );
     GRID_ASSERT( CorrIterations>=0 && (!CorrIterations || (P.Mode=="perturbative" && P.CorrPrecon=="mg")) );
-    GRID_ASSERT( CorrProjectEnds==0 || (CorrProjectEnds==1 && P.Mode=="perturbative" && P.CorrPrecon=="mg") );
+    GRID_ASSERT( CorrProjectEnds==0 || ((CorrProjectEnds==1 || CorrProjectEnds==2) && P.Mode=="perturbative" && P.CorrPrecon=="mg") );
     std::cout << GridLogMessage << "QuenchedHMCDriver parameters ("
               << (pfile.length() ? pfile : std::string("defaults")) << "):" << std::endl;
     std::cout << P << std::endl;
@@ -874,7 +876,7 @@ int main (int argc, char ** argv)
         CountedPVdagM.Op(vold[r],rhs[r]);
         PVdagMLast.Op(vold[r],Aold);
         rhs[r] = rhs[r] - Aold;
-        Q.Complement(rhs[r],rhs[r]);
+        if ( CorrProjectEnds!=2 ) Q.Complement(rhs[r],rhs[r]);   // 2: the unprojected dA v
       }
       t_rhs += usecond();
       RealD t_batch = -usecond();
@@ -914,7 +916,7 @@ int main (int argc, char ** argv)
         rsolve = std::sqrt(rsolve/bsolve);
         t_corr_resid += usecond();
         RealD t_end = -usecond();
-        for(int r=0;r<P.CorrNrhs;r++) Q.Complement(w[r],w[r]);
+        if ( CorrProjectEnds==1 ) for(int r=0;r<P.CorrNrhs;r++) Q.Complement(w[r],w[r]);   // 2: w as solved
         t_end += usecond();
         t_QM += t_end;
         t_batch += t_end/1.0e6;
