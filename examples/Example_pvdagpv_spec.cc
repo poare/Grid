@@ -28,6 +28,9 @@
       ${outDir}/PVdagPV_evals.txt   = `$k $eval $ritz $rho $resid` per line, where $eval is
                                       real, $rho = (re,im), and $resid = |PV^\dag M v - rho v|.
       ${outDir}/PVdagPV_profile.txt = Nk rows of Ls numbers, row k = |v_s|^2 for s = 0..Ls-1.
+      ${outDir}/PVdagPV_projected.txt = `$i $j $ReK $ImK $ReG $ImG` for i, j = 0..Nk-1, with
+                                      K_ij = <v_i, PV^\dag M v_j> and G_ij = <v_i, v_j> over the Nk
+                                      eigenvectors v_k as returned (not normalized), in evals order.
 
     Grid physics library, www.github.com/paboyle/Grid
 
@@ -165,6 +168,20 @@ int main (int argc, char ** argv)
                 << " resid=" << resid[k] << " wall weight=" << prof[k][0] + prof[k][Ls-1] << std::endl;
     }
 
+    //////////////////////////////////////////////////////////////////////
+    // Projection of PV^\dag M onto the span of the Nk eigenvectors: K_ij = <v_i, PV^\dag M v_j>,
+    // G_ij = <v_i, v_j>. The eigenvalues of G^{-1} K are the roots of the secular equation for
+    // PV^\dag M truncated to these PV^\dag PV modes. One PV^\dag M application per column.
+    //////////////////////////////////////////////////////////////////////
+    std::vector<std::vector<ComplexD>> Kmat(Nk, std::vector<ComplexD>(Nk)), Gmat(Nk, std::vector<ComplexD>(Nk));
+    for (int j = 0; j < Nk; j++) {
+      PVdagM.Op(evecs[j], Av);
+      for (int i = 0; i < Nk; i++) {
+        Kmat[i][j] = innerProduct(evecs[i], Av);
+        Gmat[i][j] = innerProduct(evecs[i], evecs[j]);
+      }
+    }
+
     if (FGrid->IsBoss()) {
       std::ofstream f(dir + "/PVdagPV_evals.txt");
       f << std::setprecision(16);
@@ -178,6 +195,12 @@ int main (int argc, char ** argv)
         for (int s = 0; s < Ls; s++) p << prof[k][s] << (s + 1 < Ls ? " " : "\n");
       }
       p.close();
+      std::ofstream q(dir + "/PVdagPV_projected.txt");
+      q << std::setprecision(16);
+      for (int i = 0; i < Nk; i++) for (int j = 0; j < Nk; j++)
+        q << i << " " << j << " " << real(Kmat[i][j]) << " " << imag(Kmat[i][j]) << " "
+          << real(Gmat[i][j]) << " " << imag(Gmat[i][j]) << "\n";
+      q.close();
     }
   }
 
