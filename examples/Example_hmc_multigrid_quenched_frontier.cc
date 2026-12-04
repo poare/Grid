@@ -254,8 +254,19 @@ int main (int argc, char ** argv)
   //   CorrProjectEnds   Mode perturbative, CorrPrecon mg: 1 solves A w = Q dA v with the plain
   //                     A and V-cycle and applies Q to w once, after the solve; 0: (Q A Q) w = Q dA v;
   //                     2: A w = dA v and v -> v - w with no projection anywhere (the
-  //                     unprojected first-order update, a control for the projection)
+  //                     unprojected first-order update, a control for the projection);
+  //                     3: A w = dA v with the plain A and V-cycle, then Q on w once (the
+  //                     unprojected solve with the in-span part of w removed)
+  //   CorrBlockProject  Mode perturbative, CorrPrecon mg: the blocked projector Q_b = 1 - P P^dag,
+  //                     P the block-orthonormal basis of the last rebuild (the coarse space).
+  //                     1: w -> Q_b w after the solve (and after any Q), so only the part of w
+  //                     that moves the coarse space is kept; 2: also b -> Q_b b on the right-hand
+  //                     side before the solve; 0: off
+  //   KillAfterCaps     >0: end the run after that many consecutive force solves that hit the
+  //                     outer MG iteration cap (QHMC-KILL line, then a clean exit, so the job
+  //                     script still compacts the log); 0: off
   int TwinUpdate = 0, TwinBaseline = 0, TwinBaselineEvery = 1, SolveMGEvery = 1, CorrIterations = 0, CorrProjectEnds = 0;
+  int CorrBlockProject = 0, KillAfterCaps = 0;
   {
     std::string pfile("");
     if( GridCmdOptionExists(argv,argv+argc,"--hmc-params") )
@@ -276,7 +287,8 @@ int main (int argc, char ** argv)
       if ( RD.push("QuenchedHMCDriver") ) {
         std::vector<std::pair<std::string,int *> > optional({{"TwinUpdate",&TwinUpdate},{"TwinBaseline",&TwinBaseline},
                                                              {"TwinBaselineEvery",&TwinBaselineEvery},{"SolveMGEvery",&SolveMGEvery},
-                                                             {"CorrIterations",&CorrIterations},{"CorrProjectEnds",&CorrProjectEnds}});
+                                                             {"CorrIterations",&CorrIterations},{"CorrProjectEnds",&CorrProjectEnds},
+                                                             {"CorrBlockProject",&CorrBlockProject},{"KillAfterCaps",&KillAfterCaps}});
         for(auto &o : optional) if ( RD.push(o.first) ) { RD.pop(); read(RD,o.first,*o.second); }
         RD.pop();
       }
@@ -303,13 +315,16 @@ int main (int argc, char ** argv)
     GRID_ASSERT( !TwinBaseline || (TwinUpdate && TwinBaseline<=NBASIS && TwinBaselineEvery>=1) );
     GRID_ASSERT( SolveMGEvery>=1 );
     GRID_ASSERT( CorrIterations>=0 && (!CorrIterations || (P.Mode=="perturbative" && P.CorrPrecon=="mg")) );
-    GRID_ASSERT( CorrProjectEnds==0 || ((CorrProjectEnds==1 || CorrProjectEnds==2) && P.Mode=="perturbative" && P.CorrPrecon=="mg") );
+    GRID_ASSERT( CorrProjectEnds==0 || (CorrProjectEnds>=1 && CorrProjectEnds<=3 && P.Mode=="perturbative" && P.CorrPrecon=="mg") );
+    GRID_ASSERT( CorrBlockProject>=0 && CorrBlockProject<=2 && (!CorrBlockProject || (P.Mode=="perturbative" && P.CorrPrecon=="mg")) );
+    GRID_ASSERT( KillAfterCaps>=0 );
     std::cout << GridLogMessage << "QuenchedHMCDriver parameters ("
               << (pfile.length() ? pfile : std::string("defaults")) << "):" << std::endl;
     std::cout << P << std::endl;
     std::cout << GridLogMessage << "QHMC-PARAMS-OPTIONAL TwinUpdate " << TwinUpdate << " TwinBaseline " << TwinBaseline
               << " TwinBaselineEvery " << TwinBaselineEvery << " SolveMGEvery " << SolveMGEvery
-              << " CorrIterations " << CorrIterations << " CorrProjectEnds " << CorrProjectEnds << std::endl;
+              << " CorrIterations " << CorrIterations << " CorrProjectEnds " << CorrProjectEnds
+              << " CorrBlockProject " << CorrBlockProject << " KillAfterCaps " << KillAfterCaps << std::endl;
   }
 
   Coordinate latt = GridDefaultLatt();
@@ -420,7 +435,12 @@ int main (int argc, char ** argv)
   //////////////////////////////////////////////////////////////////////
   // Basis diagnostics (DiagEvery > 0), one QHMC-DIAG line and QHMC-DIAG-LIST
   // lines per call, on the raw basis and the coarsening built from it:
-  //   nul, rq       ||A v||/||v|| and |<v|A v>|/|v|^2 of the basis vectors
+  //   nul, rq       ||A v||/||v|| (residual norm) and |<v|A v>|/|v|^2 (nulliness, the
+  //                 Rayleigh quotient) of the basis vectors; on QHMC-DIAG-LIST also
+  //                 rq_re, rq_im, the complex <v|A v>/|v|^2
+  //   ritz          the Rayleigh quotients of span(V) (eigenvalues of (V^dag V)^{-1}
+  //                 V^dag A V): mean, min, max of their moduli; on QHMC-DIAG-LIST
+  //                 ritz_re, ritz_im, sorted by modulus
   //   sin2, cos     principal angles to the reference (the starting basis):
   //                 mean sin^2, smallest cosine, cosines above 0.99 and 0.9
   //   ref_loc/glob  ||(1 - P P^dag) w||/||w|| and ||Q w||/||w|| for the
@@ -627,13 +647,25 @@ int main (int argc, char ** argv)
     SpanProjector<LatticeFermionD> Q(V);
     GRID_ASSERT( Q.Ok() );
     std::vector<RealD> nul, rq;
-    BasisNulliness(V,PVdagM,nul,rq);
+    Eigen::MatrixXcd MV;
+    BasisNulliness(V,PVdagM,nul,rq,&MV);
+    Eigen::MatrixXcd GV = BasisCrossGram(V,V);
+    std::vector<RealD> rq_re(V.size()), rq_im(V.size());
+    for (size_t b = 0; b < V.size(); b++) {
+      std::complex<double> q = MV(b,b) / GV(b,b).real();
+      rq_re[b] = q.real(); rq_im[b] = q.imag();
+    }
+    std::vector<std::complex<double> > ritz = SubspaceRayleigh(GV,MV);
+    std::vector<RealD> ritz_abs, ritz_re, ritz_im;
+    for (auto &z : ritz) { ritz_abs.push_back(std::abs(z)); ritz_re.push_back(z.real()); ritz_im.push_back(z.imag()); }
     std::ostringstream line, lists;
     line.precision(6);
-    line << "QHMC-DIAG traj " << traj << " step " << step << BasisStat("nul",nul) << BasisStat("rq",rq);
-    lists << "QHMC-DIAG-LIST traj " << traj << " step " << step << " nul " << BasisList(nul) << " rq " << BasisList(rq);
+    line << "QHMC-DIAG traj " << traj << " step " << step << BasisStat("nul",nul) << BasisStat("rq",rq)
+         << BasisStat("ritz",ritz_abs);
+    lists << "QHMC-DIAG-LIST traj " << traj << " step " << step << " nul " << BasisList(nul) << " rq " << BasisList(rq)
+          << " rq_re " << BasisList(rq_re) << " rq_im " << BasisList(rq_im)
+          << " ritz_re " << BasisList(ritz_re) << " ritz_im " << BasisList(ritz_im);
     if ( DiagRef.size() ) {
-      Eigen::MatrixXcd GV = BasisCrossGram(V,V);
       Eigen::MatrixXcd C  = BasisCrossGram(DiagRef,V);
       std::vector<RealD> cosv = PrincipalCosines(DiagGW,GV,C);
       std::vector<RealD> loc, glob;
@@ -866,6 +898,15 @@ int main (int argc, char ** argv)
     std::vector<RealD> outside(NBASIS);   // |(1-PP^dag) w| / |w|, P the blocked basis of the last rebuild
     RealD rsum = 0.0, bsum = 0.0;
     t_corr_resid = 0.0;
+    // x -> Q_b x = x - P P^dag x for one batch, with scratch the same size (overwritten)
+    std::vector<Coarsening_t::CoarseVector> cb(CorrBlockProject ? P.CorrNrhs : 0,CGrids.Coarse5d);
+    auto BlockComplement = [&](std::vector<LatticeFermionD> &x,std::vector<LatticeFermionD> &scratch) {
+      Coarsening.MrhsProjectorL1.blockProject(x,cb);
+      Coarsening.MrhsProjectorL1.blockPromote(scratch,cb);
+      for(int r=0;r<P.CorrNrhs;r++) x[r] = x[r] - scratch[r];
+      Coarsening.MrhsProjectorL1.ReleaseScratch();
+    };
+    RealD t_qb = 0.0;
     for(int b0=0;b0<NBASIS;b0+=P.CorrNrhs){
       t_rhs -= usecond();
       SpanProjector<LatticeFermionD> Q(V);
@@ -876,8 +917,9 @@ int main (int argc, char ** argv)
         CountedPVdagM.Op(vold[r],rhs[r]);
         PVdagMLast.Op(vold[r],Aold);
         rhs[r] = rhs[r] - Aold;
-        if ( CorrProjectEnds!=2 ) Q.Complement(rhs[r],rhs[r]);   // 2: the unprojected dA v
+        if ( CorrProjectEnds<2 ) Q.Complement(rhs[r],rhs[r]);   // 2, 3: the unprojected dA v
       }
+      if ( CorrBlockProject==2 ) BlockComplement(rhs,w);       // w is scratch: the solve starts from zero
       t_rhs += usecond();
       RealD t_batch = -usecond();
       RealD batch_steps = 0.0;
@@ -901,22 +943,30 @@ int main (int argc, char ** argv)
         }
       }
       t_batch = (t_batch+usecond())/1.0e6;
-      // CorrProjectEnds: the residual of the solve as run, |Q dA v - A w| / |Q dA v|, and
-      // |w|/|v| with the part in the span; then Q w, timed with the solve
-      RealD rsolve = 0.0, wfull = 0.0;
+      // CorrProjectEnds: the residual of the solve as run, |b - A w| / |b| with b the right-hand
+      // side (Q dA v for 1, dA v for 2 and 3), and |w|/|v| with the part in the span.  For 2 and 3
+      // also the part of that residual outside the span, |Q (dA v - A w)| / |Q dA v|, which
+      // says how well the solve resolved the out-of-span correction.  Then Q w, timed with
+      // the solve
+      RealD rsolve = 0.0, wfull = 0.0, rperp = -1.0;
       if ( CorrProjectEnds ) {
         t_corr_resid -= usecond();
-        RealD bsolve = 0.0;
+        RealD bsolve = 0.0, rp = 0.0, bp = 0.0;
         for(int r=0;r<P.CorrNrhs;r++){
           (old ? PVdagMLast : PVdagM).Op(w[r],Aold);   // not counted
           Aold = rhs[r] - Aold;
           rsolve += norm2(Aold); bsolve += norm2(rhs[r]);
           wfull  += std::sqrt(norm2(w[r])/norm2(vold[r]))/P.CorrNrhs;
+          if ( CorrProjectEnds>=2 ) {
+            Q.Complement(Aold,Aold);   rp += norm2(Aold);
+            Q.Complement(rhs[r],Aold); bp += norm2(Aold);
+          }
         }
         rsolve = std::sqrt(rsolve/bsolve);
+        if ( CorrProjectEnds>=2 ) rperp = std::sqrt(rp/bp);
         t_corr_resid += usecond();
         RealD t_end = -usecond();
-        if ( CorrProjectEnds==1 ) for(int r=0;r<P.CorrNrhs;r++) Q.Complement(w[r],w[r]);   // 2: w as solved
+        if ( CorrProjectEnds!=2 ) for(int r=0;r<P.CorrNrhs;r++) Q.Complement(w[r],w[r]);   // 2: w as solved
         t_end += usecond();
         t_QM += t_end;
         t_batch += t_end/1.0e6;
@@ -945,6 +995,13 @@ int main (int argc, char ** argv)
         for(int r=0;r<P.CorrNrhs;r++) outside[b0+r] = loc[r];
       }
       t_corr_resid += usecond();
+      // CorrBlockProject: keep only the part of w outside ran(P), the fraction just logged as
+      // outside; rhs is no longer needed and is the scratch
+      if ( CorrBlockProject ) {
+        t_qb -= usecond();
+        BlockComplement(w,rhs);
+        t_qb += usecond();
+      }
       RealD wratio = 0.0;
       for(int r=0;r<P.CorrNrhs;r++){
         wratio += std::sqrt(norm2(w[r])/norm2(vold[r]))/P.CorrNrhs;
@@ -956,6 +1013,7 @@ int main (int argc, char ** argv)
                 << " resid " << std::sqrt(rbatch/bbatch) << " rhs_norm2 " << bbatch
                 << " solve_resid " << (CorrProjectEnds ? rsolve : std::sqrt(rbatch/bbatch))
                 << " wfull " << (CorrProjectEnds ? wfull : wratio)
+                << " solve_resid_perp " << rperp
                 << " free_solver_MB " << mem_solver << " free_batch_MB " << FreeDeviceMB() << std::endl;
     }
     std::cout << GridLogMessage << "QHMC-UPDATE-RESID traj " << traj << " step " << step << " iterations " << steps
@@ -969,10 +1027,11 @@ int main (int argc, char ** argv)
       std::cout << GridLogMessage << "QHMC-UPDATE-TIME traj " << traj << " step " << step << " iterations " << steps
                 << " rhs " << t_rhs/1.0e6 << " gcr " << t_gcr << " vcycle " << t_M/1.0e6 << " operator " << t_A/1.0e6
                 << " q_precon " << t_QM/1.0e6 << " q_operator " << t_QA/1.0e6
-                << " other " << t_gcr-(t_M+t_A+t_QM+t_QA)/1.0e6
+                << " other " << t_gcr-(t_M+t_A+t_QM+t_QA)/1.0e6 << " q_block " << t_qb/1.0e6
                 << VcycleParts(Solver->ThreeLevelPrecon) << std::endl;
     return steps;
   };
+  int consecutive_caps = 0;   // KillAfterCaps: force solves in a row that hit the outer cap
   auto SolveAtU = [&](int traj,int step,RealD t_MD)
   {
     RealD t_import = -usecond();
@@ -1190,6 +1249,11 @@ int main (int argc, char ** argv)
       if ( mgsolve ) {
         for(int r=0;r<P.Nrhs;r++) mdsol[r]=Zero();
         Solver.Solve(mdsrc,mdsol);
+        // Capped: the outer GCR used every step it is allowed (a solve converging on exactly
+        // the last step also counts; harmless for a count of consecutive caps)
+        auto &Fo = Solver.L1PGCR;
+        if ( Fo.steps >= Fo.MaxIterations*Fo.nstep ) consecutive_caps++;
+        else                                         consecutive_caps = 0;
         // The force solve's V-cycles by part, in s (fp64 and fp32 fine level; only one is used)
         auto &V64 = Solver.ThreeLevelPrecon; auto &V32 = Solver.ThreeLevelPreconF;
         std::cout << GridLogMessage << "QHMC-SOLVE-VCYCLE traj " << traj << " step " << step
@@ -1228,6 +1292,13 @@ int main (int argc, char ** argv)
               << " free_rebuild_MB " << mem_rebuild << " free_solve_MB " << mem_solve
               << " grid_cache_MB " << (MemoryManager::DeviceCacheBytes()>>20) << std::endl;
     if ( P.Mode=="perturbative" ) ImportLast();
+    if ( KillAfterCaps && consecutive_caps>=KillAfterCaps ) {
+      std::cout << GridLogMessage << "QHMC-KILL traj " << traj << " step " << step << " consecutive_caps "
+                << consecutive_caps << " -- ending the run" << std::endl;
+      counter.Report("QHMC-MATVECS");
+      Grid_finalize();
+      std::exit(0);
+    }
   };
   auto ControlAtU = [&](int traj,int step,RealD t_MD)
   {

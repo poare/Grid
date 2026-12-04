@@ -63,20 +63,51 @@ RealD BasisCosine(const Field &w, const Field &v)
 }
 
 /**
- * Nulliness of each basis vector: nul_b = ||A v_b|| / ||v_b|| and
- * rq_b = |<v_b|A v_b>| / ||v_b||^2.
+ * Per basis vector: the residual norm nul_b = ||A v_b|| / ||v_b|| and the
+ * nulliness rq_b = |<v_b|A v_b>| / ||v_b||^2 (the Rayleigh quotient).  With M,
+ * also the compression M(i,b) = <v_i|A v_b>, for SubspaceRayleigh: one
+ * innerProductMulti per vector, no further applications of A.
  */
 template<class Field>
 void BasisNulliness(std::vector<Field> &V, LinearOperatorBase<Field> &A,
-                    std::vector<RealD> &nul, std::vector<RealD> &rq)
+                    std::vector<RealD> &nul, std::vector<RealD> &rq,
+                    Eigen::MatrixXcd *M = nullptr)
 {
   Field Av(V[0].Grid());
   nul.resize(V.size());
   rq.resize(V.size());
+  std::vector<const Field *> Vp;
+  if ( M ) {
+    for (auto &v : V) Vp.push_back(&v);
+    M->resize(V.size(),V.size());
+  }
+  std::vector<ComplexD> ip;
   for (size_t b = 0; b < V.size(); b++) {
     nul[b] = BasisVectorNulliness(V[b],A,Av);
     rq[b]  = abs(innerProduct(V[b],Av)) / norm2(V[b]);   // ComplexD is thrust::complex on GPU builds
+    if ( M ) {
+      innerProductMulti(ip,Vp,Av);                       // ip[i] = <V_i|A v_b>
+      for (size_t i = 0; i < V.size(); i++) (*M)(i,b) = ip[i];
+    }
   }
+}
+
+/**
+ * The Rayleigh quotients of span(V), independent of the basis chosen for it:
+ * the eigenvalues (Ritz values) of G^{-1} M, with G = V^dag V and M = V^dag A V,
+ * which are those of U^dag A U for any orthonormal basis U of span(V).  Sorted
+ * by modulus, smallest first.  G must be positive definite.
+ */
+inline std::vector<std::complex<double> > SubspaceRayleigh(const Eigen::MatrixXcd &G, const Eigen::MatrixXcd &M)
+{
+  Eigen::LLT<Eigen::MatrixXcd> L(0.5*(G + G.adjoint()));
+  GRID_ASSERT( L.info()==Eigen::Success );
+  Eigen::ComplexEigenSolver<Eigen::MatrixXcd> es(L.solve(M));
+  GRID_ASSERT( es.info()==Eigen::Success );
+  std::vector<std::complex<double> > r(G.rows());
+  for (int k = 0; k < G.rows(); k++) r[k] = es.eigenvalues()(k);
+  std::sort(r.begin(),r.end(),[](const std::complex<double> &a,const std::complex<double> &b){ return std::abs(a) < std::abs(b); });
+  return r;
 }
 
 /**
