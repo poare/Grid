@@ -7,6 +7,7 @@
     Usage :
       $ ./Example_pvinv_vs_pvdagm_spec <Nm> <Nk> <maxiter> <Nstop> <inFile> <outDir> <?rf>
             --grid Lx.Ly.Lz.Lt --mpi ... [--Ls 16] [--mass 0.1] [--M5 1.0,1.4,...] [--b 1.5] [--c 0.5]
+            [--noPVinv] [--evecDir <dir>]
 
       Nm      = Maximum size of approximation subspace.
       Nk      = Size of truncation subspace.
@@ -18,6 +19,9 @@
       --M5    = (Optional) comma-separated list of domain-wall heights, run one after another
                 on the same gauge field and source. Without it M5 = 1.8 and the files below go
                 in ${outDir} itself; with it they go in ${outDir}/M5_<M5>/, one per value.
+      --noPVinv = (Optional) compute PV^\dag M only; skip PV^{-1} M and its PV solves.
+      --evecDir = (Optional) directory for the eigenvector files, e.g. on a staging disk;
+                default ${outDir}. With --M5 they go in ${evecDir}/M5_<M5>/.
 
     Output:
       ${outDir}/PVdagM_evals.txt = eigenvalues of PV^\dag M, one `$idx $eval $ritz` per line.
@@ -26,6 +30,7 @@
                                    PVdagM_evals.txt, as one SciDAC file (saveSubspace;
                                    read back with loadSubspace). Needs LIME.
       ${outDir}/PVinvM_evecs     = the same for PV^{-1} M.
+      (The two _evecs files are written to ${evecDir} instead when --evecDir is given.)
 
     Grid physics library, www.github.com/paboyle/Grid
 
@@ -145,6 +150,9 @@ int main (int argc, char ** argv)
     std::string arg = GridCmdOptionPayload(argv,argv+argc,"--c");
     GridCmdOptionFloat(arg,c);
   }
+  bool skipPVinv = GridCmdOptionExists(argv,argv+argc,"--noPVinv");   // PV^dag M only: no PV solves
+  std::string evecDir = outDir;                                        // where the eigenvector files go
+  if (GridCmdOptionExists(argv,argv+argc,"--evecDir")) evecDir = GridCmdOptionPayload(argv,argv+argc,"--evecDir");
   RealD KStol    = 1e-8;   // Krylov-Schur tolerance
   RealD PVtol    = 1e-12;  // inner PV solve tolerance, well below KStol
 
@@ -170,13 +178,14 @@ int main (int argc, char ** argv)
 
   for (RealD M5 : M5s) {
     // Output directory for this M5: outDir itself without --M5, outDir/M5_<M5> with it
-    std::string dir = outDir;
+    std::string dir = outDir, edir = evecDir;
     if (M5subdirs) {
       std::ostringstream os; os << std::fixed << std::setprecision(2) << M5;
-      dir = outDir + "/M5_" + os.str();
-      if (FGrid->IsBoss()) std::filesystem::create_directories(dir);
-      FGrid->Barrier();
+      dir  = outDir  + "/M5_" + os.str();
+      edir = evecDir + "/M5_" + os.str();
     }
+    if (FGrid->IsBoss()) { std::filesystem::create_directories(dir); std::filesystem::create_directories(edir); }
+    FGrid->Barrier();
     std::cout << GridLogMessage << "=============== Mobius Ls=" << Ls << " M5=" << M5 << " m=" << mass
               << " b=" << b << " c=" << c << " -> " << dir << " ===============" << std::endl;
 
@@ -209,9 +218,10 @@ int main (int argc, char ** argv)
     if (FGrid->IsBoss()) { writeEvals(KSdag, dir + "/PVdagM_evals.txt"); }
     {
       std::vector<LatticeFermionD> evecs = KSdag.getEvecs();
-      saveSubspace(evecs, dir + "/PVdagM_evecs");      // collective: every rank
+      saveSubspace(evecs, edir + "/PVdagM_evecs");      // collective: every rank
     }
 
+    if (skipPVinv) continue;
     std::cout << GridLogMessage << "*************** PV^-1 M ****************" << std::endl;
     KrylovSchur KSinv(PVinvM, FGrid, KStol, RF);
     RealD t2 = usecond();
@@ -222,7 +232,7 @@ int main (int argc, char ** argv)
     if (FGrid->IsBoss()) { writeEvals(KSinv, dir + "/PVinvM_evals.txt"); }
     {
       std::vector<LatticeFermionD> evecs = KSinv.getEvecs();
-      saveSubspace(evecs, dir + "/PVinvM_evecs");      // collective: every rank
+      saveSubspace(evecs, edir + "/PVinvM_evecs");      // collective: every rank
     }
   }
 
