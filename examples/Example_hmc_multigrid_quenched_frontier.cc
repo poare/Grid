@@ -265,8 +265,11 @@ int main (int argc, char ** argv)
   //   KillAfterCaps     >0: end the run after that many consecutive force solves that hit the
   //                     outer MG iteration cap (QHMC-KILL line, then a clean exit, so the job
   //                     script still compacts the log); 0: off
+  //   CorrFineNstep     Mode perturbative, CorrPrecon mg: >0 sets the fine smoother's GCR steps in
+  //                     the update's V-cycle only (the force solve keeps MultiGrid.FineSmoother);
+  //                     0: the same smoother as the force solve
   int TwinUpdate = 0, TwinBaseline = 0, TwinBaselineEvery = 1, SolveMGEvery = 1, CorrIterations = 0, CorrProjectEnds = 0;
-  int CorrBlockProject = 0, KillAfterCaps = 0;
+  int CorrBlockProject = 0, KillAfterCaps = 0, CorrFineNstep = 0;
   {
     std::string pfile("");
     if( GridCmdOptionExists(argv,argv+argc,"--hmc-params") )
@@ -288,7 +291,8 @@ int main (int argc, char ** argv)
         std::vector<std::pair<std::string,int *> > optional({{"TwinUpdate",&TwinUpdate},{"TwinBaseline",&TwinBaseline},
                                                              {"TwinBaselineEvery",&TwinBaselineEvery},{"SolveMGEvery",&SolveMGEvery},
                                                              {"CorrIterations",&CorrIterations},{"CorrProjectEnds",&CorrProjectEnds},
-                                                             {"CorrBlockProject",&CorrBlockProject},{"KillAfterCaps",&KillAfterCaps}});
+                                                             {"CorrBlockProject",&CorrBlockProject},{"KillAfterCaps",&KillAfterCaps},
+                                                             {"CorrFineNstep",&CorrFineNstep}});
         for(auto &o : optional) if ( RD.push(o.first) ) { RD.pop(); read(RD,o.first,*o.second); }
         RD.pop();
       }
@@ -318,13 +322,15 @@ int main (int argc, char ** argv)
     GRID_ASSERT( CorrProjectEnds==0 || (CorrProjectEnds>=1 && CorrProjectEnds<=3 && P.Mode=="perturbative" && P.CorrPrecon=="mg") );
     GRID_ASSERT( CorrBlockProject>=0 && CorrBlockProject<=2 && (!CorrBlockProject || (P.Mode=="perturbative" && P.CorrPrecon=="mg")) );
     GRID_ASSERT( KillAfterCaps>=0 );
+    GRID_ASSERT( CorrFineNstep>=0 && (!CorrFineNstep || (P.Mode=="perturbative" && P.CorrPrecon=="mg")) );
     std::cout << GridLogMessage << "QuenchedHMCDriver parameters ("
               << (pfile.length() ? pfile : std::string("defaults")) << "):" << std::endl;
     std::cout << P << std::endl;
     std::cout << GridLogMessage << "QHMC-PARAMS-OPTIONAL TwinUpdate " << TwinUpdate << " TwinBaseline " << TwinBaseline
               << " TwinBaselineEvery " << TwinBaselineEvery << " SolveMGEvery " << SolveMGEvery
               << " CorrIterations " << CorrIterations << " CorrProjectEnds " << CorrProjectEnds
-              << " CorrBlockProject " << CorrBlockProject << " KillAfterCaps " << KillAfterCaps << std::endl;
+              << " CorrBlockProject " << CorrBlockProject << " KillAfterCaps " << KillAfterCaps
+              << " CorrFineNstep " << CorrFineNstep << std::endl;
   }
 
   Coordinate latt = GridDefaultLatt();
@@ -441,6 +447,9 @@ int main (int argc, char ** argv)
   //   ritz          the Rayleigh quotients of span(V) (eigenvalues of (V^dag V)^{-1}
   //                 V^dag A V): mean, min, max of their moduli; on QHMC-DIAG-LIST
   //                 ritz_re, ritz_im, sorted by modulus
+  //   gsrq          |<u|A u>| for the basis u after modified Gram-Schmidt in index order
+  //                 (the per-vector nulliness of the orthonormalized basis); on
+  //                 QHMC-DIAG-LIST also gsrq_re, gsrq_im, in basis order
   //   sin2, cos     principal angles to the reference (the starting basis):
   //                 mean sin^2, smallest cosine, cosines above 0.99 and 0.9
   //   ref_loc/glob  ||(1 - P P^dag) w||/||w|| and ||Q w||/||w|| for the
@@ -658,13 +667,17 @@ int main (int argc, char ** argv)
     std::vector<std::complex<double> > ritz = SubspaceRayleigh(GV,MV);
     std::vector<RealD> ritz_abs, ritz_re, ritz_im;
     for (auto &z : ritz) { ritz_abs.push_back(std::abs(z)); ritz_re.push_back(z.real()); ritz_im.push_back(z.imag()); }
+    std::vector<std::complex<double> > gsrq = GramSchmidtRayleigh(GV,MV);
+    std::vector<RealD> gsrq_abs, gsrq_re, gsrq_im;
+    for (auto &z : gsrq) { gsrq_abs.push_back(std::abs(z)); gsrq_re.push_back(z.real()); gsrq_im.push_back(z.imag()); }
     std::ostringstream line, lists;
     line.precision(6);
     line << "QHMC-DIAG traj " << traj << " step " << step << BasisStat("nul",nul) << BasisStat("rq",rq)
-         << BasisStat("ritz",ritz_abs);
+         << BasisStat("ritz",ritz_abs) << BasisStat("gsrq",gsrq_abs);
     lists << "QHMC-DIAG-LIST traj " << traj << " step " << step << " nul " << BasisList(nul) << " rq " << BasisList(rq)
           << " rq_re " << BasisList(rq_re) << " rq_im " << BasisList(rq_im)
-          << " ritz_re " << BasisList(ritz_re) << " ritz_im " << BasisList(ritz_im);
+          << " ritz_re " << BasisList(ritz_re) << " ritz_im " << BasisList(ritz_im)
+          << " gsrq_re " << BasisList(gsrq_re) << " gsrq_im " << BasisList(gsrq_im);
     if ( DiagRef.size() ) {
       Eigen::MatrixXcd C  = BasisCrossGram(DiagRef,V);
       std::vector<RealD> cosv = PrincipalCosines(DiagGW,GV,C);
@@ -881,8 +894,10 @@ int main (int argc, char ** argv)
     }
     std::unique_ptr<PVdagMMultiGridSolver<MobiusFermionD,MobiusFermionF,Coarsening_t>> Solver;
     if ( P.CorrPrecon=="mg" ) {
-      if ( old ) Solver.reset(new PVdagMMultiGridSolver<MobiusFermionD,MobiusFermionF,Coarsening_t>(DdwfLast,DpvLast,DdwfLastF,DpvLastF,Coarsening,P.MultiGrid,P.CorrNrhs));
-      else       Solver.reset(new PVdagMMultiGridSolver<MobiusFermionD,MobiusFermionF,Coarsening_t>(Ddwf,Dpv,DdwfF,DpvF,Coarsening,P.MultiGrid,P.CorrNrhs));
+      auto MGcorr = P.MultiGrid;                                   // CorrFineNstep: a deeper smoother for the update only
+      if ( CorrFineNstep ) MGcorr.FineSmoother.Nstep = CorrFineNstep;
+      if ( old ) Solver.reset(new PVdagMMultiGridSolver<MobiusFermionD,MobiusFermionF,Coarsening_t>(DdwfLast,DpvLast,DdwfLastF,DpvLastF,Coarsening,MGcorr,P.CorrNrhs));
+      else       Solver.reset(new PVdagMMultiGridSolver<MobiusFermionD,MobiusFermionF,Coarsening_t>(Ddwf,Dpv,DdwfF,DpvF,Coarsening,MGcorr,P.CorrNrhs));
     }
     RealD mem_solver = FreeDeviceMB();
     RealD t_rhs = 0.0, t_M = 0.0, t_A = 0.0, t_QM = 0.0, t_QA = 0.0, t_gcr = 0.0;   // QHMC-UPDATE-TIME

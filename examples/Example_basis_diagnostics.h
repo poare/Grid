@@ -111,6 +111,26 @@ inline std::vector<std::complex<double> > SubspaceRayleigh(const Eigen::MatrixXc
 }
 
 /**
+ * The nulliness of the basis after modified Gram-Schmidt in index order (as
+ * OrthonormaliseBasis does it): <u_b|A u_b> for U = V R^{-1}, where V = U R
+ * with R upper triangular and positive on the diagonal.  From G = V^dag V =
+ * R^dag R (Cholesky, L = R^dag) and M = V^dag A V: U^dag A U = L^{-1} M L^{-dag},
+ * so no further applications of A.  Unlike SubspaceRayleigh this depends on
+ * the basis chosen for span(V), and on the order of the vectors.  G must be
+ * positive definite.
+ */
+inline std::vector<std::complex<double> > GramSchmidtRayleigh(const Eigen::MatrixXcd &G, const Eigen::MatrixXcd &M)
+{
+  Eigen::LLT<Eigen::MatrixXcd> L(0.5*(G + G.adjoint()));
+  GRID_ASSERT( L.info()==Eigen::Success );
+  Eigen::MatrixXcd X = L.matrixL().solve(M);                        // L^{-1} M
+  Eigen::MatrixXcd C = L.matrixL().solve(X.adjoint()).adjoint();    // (L^{-1} X^dag)^dag = L^{-1} M L^{-dag}
+  std::vector<std::complex<double> > d(G.rows());
+  for (int k = 0; k < G.rows(); k++) d[k] = C(k,k);
+  return d;
+}
+
+/**
  * G(i,j) = <W_i|V_j>.  W may be stored at lower precision; each W_i is
  * converted into one temporary of V's type.
  */
