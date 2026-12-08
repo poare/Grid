@@ -36,6 +36,11 @@ Author: Peter Boyle <pboyle@bnl.gov>
 // Compile-time: NBASIS defaults to 60, the production basis; a subspace file
 // may hold more vectors, the load reads only the first NBASIS.  -DNBASIS=8
 // cuts it down for laptop runs.
+//
+// Basis tests (Shamir):
+//   --krein                 Krein Petrov-Galerkin coarsening on the same basis
+//   --leftbasis [--pv-tol t] Galerkin on the left basis eta V (eta v = PV^{-1} G5R5 v),
+//                           on {V[:n/2], eta V[:n/2]}, and on V[:n/2], same sources
 // examples/Makefile.am builds the fp32-coarse and fp32-dense-inversion
 // variants below as their own binaries.
 //
@@ -105,6 +110,27 @@ void KreinBasisNulliness(AOp &A, BOp &B, std::vector<Field> &basis)
             << "  |rq_L| " << sL/n << " nul_L " << snL/n << std::endl;
 }
 
+// Nulliness of a basis for A = PV^dag M as right and as left vectors.  For unit u:
+//   rq = <u|A|u>,  nul_R = |A u|,  nul_L = |A^dag u| .
+template<class AOp,class Field>
+void BasisNulliness(AOp &A, std::vector<Field> &basis, const std::string &label)
+{
+  GridBase *g = basis[0].Grid();
+  Field u(g), t(g);
+  RealD sq=0.0, snR=0.0, snL=0.0;
+  int n = basis.size();
+  for(int k=0;k<n;k++){
+    u = basis[k] * (1.0/std::sqrt(norm2(basis[k])));
+    A.Op(u,t);    ComplexD rq = innerProduct(u,t);  RealD nulR = std::sqrt(norm2(t));
+    A.AdjOp(u,t); RealD nulL = std::sqrt(norm2(t));
+    std::cout << GridLogMessage << "BASIS " << label << " " << k << " rq " << rq
+              << " nul_R " << nulR << " nul_L " << nulL << std::endl;
+    sq += abs(rq); snR += nulR; snL += nulL;
+  }
+  std::cout << GridLogMessage << "BASIS " << label << " mean |rq| " << sq/n
+            << " nul_R " << snR/n << " nul_L " << snL/n << std::endl;
+}
+
 int main (int argc, char ** argv)
 {
   Grid_init(&argc,&argv);
@@ -142,6 +168,22 @@ int main (int argc, char ** argv)
     GRID_ASSERT( P.MultiGrid.Setup.FinePrecision == MGPrecision::fp64 );  // hook is on the fp64 V-cycle only
     for(int d=0;d<4;d++) GRID_ASSERT( P.MultiGrid.Setup.Block1[d] >= 3 ); // B reaches 3 fine hops
     if ( P.MobiusC != 0.0 ) std::cout << GridLogMessage << "WARNING: --krein with MobiusC != 0: no eta exists" << std::endl;
+  }
+
+  // --leftbasis: after the Galerkin solve(s) on the right basis V, Galerkin solves on
+  //   the left basis eta V, the paired basis {V[:n/2], eta V[:n/2]}, and V[:n/2] alone,
+  //   all on the SAME sources.  eta v = G5R5 PV^{-dag} v = PV^{-1} G5R5 v (Shamir:
+  //   G5R5 PV G5R5 = PV^dag), one red-black PV solve per vector, tolerance --pv-tol.
+  bool leftbasis = GridCmdOptionExists(argv,argv+argc,"--leftbasis");
+  RealD pvtol = 1e-6;
+  if ( GridCmdOptionExists(argv,argv+argc,"--pv-tol") ) {
+    std::string arg = GridCmdOptionPayload(argv,argv+argc,"--pv-tol");
+    GridCmdOptionFloat(arg,pvtol);
+  }
+  if ( leftbasis ) {
+    GRID_ASSERT( !krein );
+    GRID_ASSERT( P.MobiusB == 1.0 && P.MobiusC == 0.0 );   // eta = PV^{-1} G5R5 needs Shamir
+    static_assert( NBASIS % 2 == 0, "--leftbasis splits the basis in half" );
   }
 
   Coordinate latt = GridDefaultLatt();
@@ -205,9 +247,15 @@ int main (int argc, char ** argv)
 
   Coarsening_t  Coarsening(CGrids, FGridsF, P.MultiGrid.Setup);
 
+  GridStopWatch setupTimer; setupTimer.Start();
   Coarsening.GetSubspace(RNG5, PVdagM);
+  setupTimer.Stop();
+  std::cout << GridLogMessage << "SETUP right basis: " << NBASIS << " vectors in "
+            << setupTimer.Elapsed() << ", per vector "
+            << setupTimer.useconds()/1.0e6/NBASIS << " s" << std::endl;
   if ( krein ) KreinBasisNulliness(PVdagM, KreinOp, Coarsening.rawNull);
-  Coarsening.Coarsen(PVdagM, krein);       // --krein keeps the basis for the Krein coarsening
+  if ( leftbasis ) BasisNulliness(PVdagM, Coarsening.rawNull, "right");
+  Coarsening.Coarsen(PVdagM, krein || leftbasis);   // keep the basis for the later coarsenings
   Coarsening.BuildDenseBottom();
   Coarsening.CertifyCoarsening(PVdagM);
 
@@ -221,10 +269,11 @@ int main (int argc, char ** argv)
     return src;
   };
   // src by value: the Krein solve reuses the Galerkin solve's sources
-  auto RunSolve = [&](Coarsening_t &C, std::vector<LatticeFermionD> src, KreinOp_t *K)
+  auto RunSolve = [&](auto &C, std::vector<LatticeFermionD> src, KreinOp_t *K)
   {
+    typedef std::remove_reference_t<decltype(C)> C_t;
     int nr = src.size();
-    PVdagMMultiGridSolver<MobiusFermionD,MobiusFermionF,Coarsening_t> Solver(Ddwf,Dpv,DdwfF,DpvF,C,P.MultiGrid,nr);
+    PVdagMMultiGridSolver<MobiusFermionD,MobiusFermionF,C_t> Solver(Ddwf,Dpv,DdwfF,DpvF,C,P.MultiGrid,nr);
     if ( K ) Solver.ThreeLevelPrecon.PreRestrict = [K](std::vector<LatticeFermionD> &res){
       LatticeFermionD t(res[0].Grid());
       for(auto &x : res){ K->Restrict(x,t); x = t; }
@@ -249,6 +298,55 @@ int main (int argc, char ** argv)
     CoarseningK.CertifyCoarsening(KreinOp);
     RunSolve(CoarseningK, srcN, &KreinOp);
     if ( P.SolveSingleRHS && P.Nrhs != 1 ) RunSolve(CoarseningK, src1, &KreinOp);
+  }
+
+  if ( leftbasis ) {
+    std::vector<LatticeFermionD> right = std::move(Coarsening.rawNull);
+    Coarsening.DiscardBasis();
+    const int h = NBASIS/2;
+
+    // Left basis: eta v_k = PV^{-1} G5R5 v_k
+    ConjugateGradient<LatticeFermionD> PVCG(pvtol,10000);
+    SchurRedBlackDiagTwoSolve<LatticeFermionD> PVSchur(PVCG);
+    PauliVillarsSolverRBprec<LatticeFermionD,SchurRedBlackDiagTwoSolve<LatticeFermionD>> PVinv(PVSchur);
+    std::vector<LatticeFermionD> left(NBASIS,FGrid);
+    LatticeFermionD gv(FGrid);
+    RealD tsum = 0.0;
+    for(int k=0;k<NBASIS;k++){
+      G5R5(gv,right[k]);
+      left[k] = Zero();
+      GridStopWatch w; w.Start();
+      PVinv(Dpv,gv,left[k]);
+      w.Stop();
+      tsum += w.useconds()/1.0e6;
+      std::cout << GridLogMessage << "PV MAP " << k << " time " << w.useconds()/1.0e6
+                << " s  CG iterations " << PVCG.IterationsToComplete << "  tol " << pvtol << std::endl;
+    }
+    std::cout << GridLogMessage << "PV MAP total " << tsum << " s, per vector " << tsum/NBASIS << " s" << std::endl;
+    BasisNulliness(PVdagM, left, "left");
+
+    auto RunBasis = [&](auto &C, std::vector<LatticeFermionD> basis, const std::string &label)
+    {
+      std::cout << GridLogMessage << "=============== Galerkin on the " << label
+                << " basis (" << basis.size() << " vectors) ===============" << std::endl;
+      C.rawNull = std::move(basis);
+      C.Coarsen(PVdagM);
+      C.BuildDenseBottom();
+      C.CertifyCoarsening(PVdagM);
+      RunSolve(C, srcN, nullptr);
+      if ( P.SolveSingleRHS && P.Nrhs != 1 ) RunSolve(C, src1, nullptr);
+    };
+    { Coarsening_t C(CGrids, FGridsF, P.MultiGrid.Setup); RunBasis(C, left, "left eta V"); }
+    {
+      std::vector<LatticeFermionD> mix(right.begin(), right.begin()+h);
+      mix.insert(mix.end(), left.begin(), left.begin()+h);
+      Coarsening_t C(CGrids, FGridsF, P.MultiGrid.Setup); RunBasis(C, mix, "paired V[:n/2] + eta V[:n/2]");
+    }
+    {
+      typedef PVdagMMultiGridCoarsening<vSpinColourVector,CoarseScalar_t,NBASIS/2> CoarseningHalf_t;
+      CoarseningHalf_t C(CGrids, FGridsF, P.MultiGrid.Setup);
+      RunBasis(C, std::vector<LatticeFermionD>(right.begin(), right.begin()+h), "right V[:n/2]");
+    }
   }
 
   Grid_finalize();
