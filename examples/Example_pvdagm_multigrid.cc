@@ -78,6 +78,33 @@ struct PVdagMDriverParams : Serializable {
       Config(""), Nrhs(12), SolveSingleRHS(1) {};
 };
 
+// Nulliness of the raw basis as right vectors of A = PV^dag M, and of its images
+// w = G5R5 M v (= eta A v, Shamir) as left vectors.  For unit v and unit w:
+//   rq_R = <v|A|v>, nul_R = |A v|,   rq_L = <w|A|w>, nul_L = |A^dag w| .
+template<class AOp,class BOp,class Field>
+void KreinBasisNulliness(AOp &A, BOp &B, std::vector<Field> &basis)
+{
+  GridBase *g = basis[0].Grid();
+  Field v(g), w(g), t(g);
+  RealD sR=0.0, sL=0.0, snR=0.0, snL=0.0;
+  int n = basis.size();
+  for(int k=0;k<n;k++){
+    v = basis[k] * (1.0/std::sqrt(norm2(basis[k])));
+    A.Op(v,t);
+    ComplexD rqR = innerProduct(v,t);  RealD nulR = std::sqrt(norm2(t));
+    B.EtaA(v,w);
+    w = w * (1.0/std::sqrt(norm2(w)));
+    A.Op(w,t);
+    ComplexD rqL = innerProduct(w,t);
+    A.AdjOp(w,t);                      RealD nulL = std::sqrt(norm2(t));
+    std::cout << GridLogMessage << "KREIN BASIS " << k << " rq_R " << rqR << " nul_R " << nulR
+              << "  rq_L " << rqL << " nul_L " << nulL << std::endl;
+    sR += abs(rqR); sL += abs(rqL); snR += nulR; snL += nulL;
+  }
+  std::cout << GridLogMessage << "KREIN BASIS mean |rq_R| " << sR/n << " nul_R " << snR/n
+            << "  |rq_L| " << sL/n << " nul_L " << snL/n << std::endl;
+}
+
 int main (int argc, char ** argv)
 {
   Grid_init(&argc,&argv);
@@ -107,6 +134,16 @@ int main (int argc, char ** argv)
     std::cout << P << std::endl;
   }
 
+  // --krein: after the Galerkin solve(s), the Krein Petrov-Galerkin solve(s)
+  // (left space W = G5R5 M P, coarse operator P^dag B P) on the SAME basis
+  // and the SAME sources.  Shamir only (MobiusB 1, MobiusC 0).
+  bool krein = GridCmdOptionExists(argv,argv+argc,"--krein");
+  if ( krein ) {
+    GRID_ASSERT( P.MultiGrid.Setup.FinePrecision == MGPrecision::fp64 );  // hook is on the fp64 V-cycle only
+    for(int d=0;d<4;d++) GRID_ASSERT( P.MultiGrid.Setup.Block1[d] >= 3 ); // B reaches 3 fine hops
+    if ( P.MobiusC != 0.0 ) std::cout << GridLogMessage << "WARNING: --krein with MobiusC != 0: no eta exists" << std::endl;
+  }
+
   Coordinate latt = GridDefaultLatt();
   Coordinate mpi  = GridDefaultMpi();
   Coordinate fsimd= GridDefaultSimd(Nd,vComplex::Nsimd());
@@ -134,6 +171,8 @@ int main (int argc, char ** argv)
 
   typedef PVdagMLinearOperator<MobiusFermionD,LatticeFermionD> PVdagM_t;
   PVdagM_t PVdagM(Ddwf,Dpv);
+  typedef KreinPVdagMLinearOperator<MobiusFermionD,LatticeFermionD> KreinOp_t;
+  KreinOp_t KreinOp(Ddwf,Dpv);
 
   //////////////////////////////////////////////////////////////////////
   // Grids -> coarsening -> dense bottom.  Scope order is lifetime order.
@@ -167,23 +206,50 @@ int main (int argc, char ** argv)
   Coarsening_t  Coarsening(CGrids, FGridsF, P.MultiGrid.Setup);
 
   Coarsening.GetSubspace(RNG5, PVdagM);
-  Coarsening.Coarsen(PVdagM);
+  if ( krein ) KreinBasisNulliness(PVdagM, KreinOp, Coarsening.rawNull);
+  Coarsening.Coarsen(PVdagM, krein);       // --krein keeps the basis for the Krein coarsening
   Coarsening.BuildDenseBottom();
   Coarsening.CertifyCoarsening(PVdagM);
 
   //////////////////////////////////////////////////////////////////////
   // Solves: mrhs then (optionally) single RHS through the SAME objects.
   //////////////////////////////////////////////////////////////////////
-  auto RunSolve = [&](int nr)
+  auto Sources = [&](int nr)
   {
-    PVdagMMultiGridSolver<MobiusFermionD,MobiusFermionF,Coarsening_t> Solver(Ddwf,Dpv,DdwfF,DpvF,Coarsening,P.MultiGrid,nr);
-    std::vector<LatticeFermionD> src(nr,FGrid), sol(nr,FGrid);
-    for(int r=0;r<nr;r++){ gaussian(RNG5,src[r]); sol[r]=Zero(); }
+    std::vector<LatticeFermionD> src(nr,FGrid);
+    for(int r=0;r<nr;r++) gaussian(RNG5,src[r]);
+    return src;
+  };
+  // src by value: the Krein solve reuses the Galerkin solve's sources
+  auto RunSolve = [&](Coarsening_t &C, std::vector<LatticeFermionD> src, KreinOp_t *K)
+  {
+    int nr = src.size();
+    PVdagMMultiGridSolver<MobiusFermionD,MobiusFermionF,Coarsening_t> Solver(Ddwf,Dpv,DdwfF,DpvF,C,P.MultiGrid,nr);
+    if ( K ) Solver.ThreeLevelPrecon.PreRestrict = [K](std::vector<LatticeFermionD> &res){
+      LatticeFermionD t(res[0].Grid());
+      for(auto &x : res){ K->Restrict(x,t); x = t; }
+    };
+    std::vector<LatticeFermionD> sol(nr,FGrid);
+    for(int r=0;r<nr;r++) sol[r]=Zero();
     Solver.Solve(src,sol);
   };
 
-  RunSolve(P.Nrhs);
-  if ( P.SolveSingleRHS && P.Nrhs != 1 ) RunSolve(1);
+  std::vector<LatticeFermionD> srcN = Sources(P.Nrhs);
+  RunSolve(Coarsening, srcN, nullptr);
+  std::vector<LatticeFermionD> src1;
+  if ( P.SolveSingleRHS && P.Nrhs != 1 ) { src1 = Sources(1); RunSolve(Coarsening, src1, nullptr); }
+
+  if ( krein ) {
+    std::cout << GridLogMessage << "=============== Krein Petrov-Galerkin coarsening ===============" << std::endl;
+    Coarsening_t CoarseningK(CGrids, FGridsF, P.MultiGrid.Setup, 3);
+    CoarseningK.rawNull = std::move(Coarsening.rawNull);
+    Coarsening.DiscardBasis();
+    CoarseningK.Coarsen(KreinOp);
+    CoarseningK.BuildDenseBottom();
+    CoarseningK.CertifyCoarsening(KreinOp);
+    RunSolve(CoarseningK, srcN, &KreinOp);
+    if ( P.SolveSingleRHS && P.Nrhs != 1 ) RunSolve(CoarseningK, src1, &KreinOp);
+  }
 
   Grid_finalize();
 }

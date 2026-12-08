@@ -11,7 +11,8 @@ include Make.inc
 bin_PROGRAMS += Example_pvdagm_multigrid_fp32coarse \
                 Example_pvdagm_multigrid_fp32coarse_fp32dense \
                 Example_pvdagm_multigrid_fp32coarse_fp32dense_recur \
-                Example_hdcg_multigrid_fp32coarse
+                Example_hdcg_multigrid_fp32coarse \
+                Example_pvdagm_multigrid_nb40
 
 Example_pvdagm_multigrid_fp32coarse_SOURCES  = Example_pvdagm_multigrid.cc
 Example_pvdagm_multigrid_fp32coarse_CPPFLAGS = -DCOARSE_SINGLE
@@ -28,3 +29,8 @@ Example_pvdagm_multigrid_fp32coarse_fp32dense_recur_LDADD    = $(top_builddir)/G
 Example_hdcg_multigrid_fp32coarse_SOURCES  = Example_hdcg_multigrid.cc
 Example_hdcg_multigrid_fp32coarse_CPPFLAGS = -DCOARSE_SINGLE
 Example_hdcg_multigrid_fp32coarse_LDADD    = $(top_builddir)/Grid/libGrid.a
+
+# 40-vector basis (16^3x32 tests); NBASIS is compile-time.
+Example_pvdagm_multigrid_nb40_SOURCES  = Example_pvdagm_multigrid.cc
+Example_pvdagm_multigrid_nb40_CPPFLAGS = -DNBASIS=40
+Example_pvdagm_multigrid_nb40_LDADD    = $(top_builddir)/Grid/libGrid.a

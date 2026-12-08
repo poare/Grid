@@ -328,6 +328,9 @@ public:
   GridBase *_CoarseGrid, *_CoarseGridMrhs;
   std::function<void(int)> SetSloppy = [](int){};
   int SloppyComms = 0;                 // value passed to SetSloppy on entry
+  // Optional fine map applied in place to the residual before restriction
+  // (Petrov-Galerkin: restriction W^dag = P^dag R).  Empty = Galerkin, P^dag.
+  std::function<void(std::vector<FineField> &)> PreRestrict;
   // Wall time of each part, in us, summed over calls; usecond, so they do not
   // depend on TIMERS_ON.  Fine: the two fine-operator residuals.
   RealD TimeFine = 0.0, TimeProject = 0.0, TimeCoarse = 0.0, TimePromote = 0.0, TimeSmooth = 0.0;
@@ -359,6 +362,7 @@ public:
     {
       GRID_TRACE("MGProject");
       TimeProject -= usecond();
+      if ( PreRestrict ) PreRestrict(vec1);
       _Projector.blockProject(vec1,CsrcMrhs);
       TimeProject += usecond();
     }

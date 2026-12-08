@@ -135,6 +135,67 @@ public:
 };
 
 //////////////////////////////////////////////////////////////////////
+// B = M^dag G5R5 PV^dag M = A^dag eta A (Hermitian, indefinite), for the
+// Krein Petrov-Galerkin coarse correction of A = PV^dag M.
+//
+// For Shamir, A is eta-self-adjoint with eta = G5R5 PV^{-dag}, and
+// eta A = G5R5 M needs no PV solve.  With left space W = eta A P for ANY
+// prolongator P, the coarse operator W^dag A P = P^dag B P is Hermitian
+// and the restriction is W^dag r = P^dag (M^dag G5R5 r).  So the
+// coarsening is the ordinary Galerkin coarsening of B, and the V-cycle
+// applies Restrict before projecting.  For Mobius (c != 0) eta does not
+// exist and this is only a heuristic.
+//
+// B has three fine hops (M, PV^dag, M^dag): the coarse stencil needs
+// hops >= 3 and every Block1 extent >= 3.
+//////////////////////////////////////////////////////////////////////
+template<class Matrix,class Field>
+class KreinPVdagMLinearOperator : public LinearOperatorBase<Field> {
+  Matrix &_Mat;
+  Matrix &_PV;
+public:
+  KreinPVdagMLinearOperator(Matrix &Mat,Matrix &PV): _Mat(Mat),_PV(PV) {};
+  void SloppyComms(int sloppy)
+  {
+    _Mat.SloppyComms(sloppy);
+    _PV.SloppyComms(sloppy);
+  }
+  void OpDiag (const Field &in, Field &out)                 { GRID_ASSERT(0); }
+  void OpDir  (const Field &in, Field &out,int dir,int disp) { GRID_ASSERT(0); }
+  void OpDirAll  (const Field &in, std::vector<Field> &out)  { GRID_ASSERT(0); };
+  // out = M^dag G5R5 in: the fine part of the restriction W^dag = P^dag M^dag G5R5
+  void Restrict(const Field &in, Field &out)
+  {
+    Field tmp(in.Grid());
+    G5R5(tmp,in);
+    _Mat.Mdag(tmp,out);
+  }
+  // out = G5R5 M in = eta A in (Shamir): the left image of a right vector, no PV solve
+  void EtaA(const Field &in, Field &out)
+  {
+    Field tmp(in.Grid());
+    _Mat.M(in,tmp);
+    G5R5(out,tmp);
+  }
+  void Op     (const Field &in, Field &out)
+  {
+    Field tmp(in.Grid()), tmp2(in.Grid());
+    _Mat.M(in,tmp);
+    _PV.Mdag(tmp,tmp2);
+    Restrict(tmp2,out);
+  }
+  void AdjOp  (const Field &in, Field &out) { Op(in,out); }   // Hermitian
+  void HermOpAndNorm(const Field &in, Field &out,RealD &n1,RealD &n2)
+  {
+    Op(in,out);
+    ComplexD d=innerProduct(in,out);
+    n1=real(d);
+    n2=norm2(out);
+  }
+  void HermOp(const Field &in, Field &out) { Op(in,out); }
+};
+
+//////////////////////////////////////////////////////////////////////
 // Op + shift for any operator (coarse levels).
 //////////////////////////////////////////////////////////////////////
 template<class Field>

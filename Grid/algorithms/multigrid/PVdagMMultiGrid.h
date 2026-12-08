@@ -244,8 +244,8 @@ public:
   MGCoarseGrids                     &Grids;      // borrowed
   MGFineGridsF                      &GridsF;     // borrowed
   MGSetupParams                      Params;
-  NextToNearestStencilGeometry5D     geom;
-  NextToNearestStencilGeometry5D     geom2;
+  NonLocalStencilGeometry5D          geom;       // hops: 2 for PV^dag M, 3 for the Krein operator B
+  NonLocalStencilGeometry5D          geom2;
   CoarseOperator                     CoarseOpPV;
   CoarseCoarseOperator               CoarseOpL2;
   ProjectorL1_t                      MrhsProjectorL1;  // store follows the coarse sector
@@ -257,12 +257,12 @@ public:
   GridCartesian                     *CCMrhs;
   int                                nrhs;
 
-  PVdagMMultiGridCoarsening(MGCoarseGrids &_Grids, MGFineGridsF &_GridsF, const MGSetupParams &P)
+  PVdagMMultiGridCoarsening(MGCoarseGrids &_Grids, MGFineGridsF &_GridsF, const MGSetupParams &P, int hops=2)
     : Grids(_Grids),
       GridsF(_GridsF),
       Params(P),
-      geom (_Grids.Coarse5d),
-      geom2(_Grids.CoarseCoarse5d),
+      geom (_Grids.Coarse5d,hops),
+      geom2(_Grids.CoarseCoarse5d,hops),
       CoarseOpPV(geom ,_Grids.Coarse5d),
       CoarseOpL2(geom2,_Grids.CoarseCoarse5d),
       DenseCC(nullptr),
