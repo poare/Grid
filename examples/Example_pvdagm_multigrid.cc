@@ -329,6 +329,14 @@ int main (int argc, char ** argv)
     {
       std::cout << GridLogMessage << "=============== Galerkin on the " << label
                 << " basis (" << basis.size() << " vectors) ===============" << std::endl;
+      // Galerkin depends only on span(basis); the coarsening's Gram guard expects it
+      // globally orthonormal, as CreateSubspaceGCR leaves the right basis.  eta is not
+      // unitary, so eta V and the paired set are not: orthonormalise as GlobalOrthonormalise.
+      for(auto &x : basis) x = x * (1.0/std::sqrt(norm2(x)));
+      for(int i=0;i<(int)basis.size();i++){
+        basisOrthogonalize(basis,basis[i],i);
+        basis[i] = basis[i] * (1.0/std::sqrt(norm2(basis[i])));
+      }
       C.rawNull = std::move(basis);
       C.Coarsen(PVdagM);
       C.BuildDenseBottom();
