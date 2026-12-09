@@ -7,7 +7,7 @@
     Usage :
       $ ./Example_pvinv_vs_pvdagm_spec <Nm> <Nk> <maxiter> <Nstop> <inFile> <outDir> <?rf>
             --grid Lx.Ly.Lz.Lt --mpi ... [--Ls 16] [--mass 0.1] [--M5 1.0,1.4,...] [--b 1.5] [--c 0.5]
-            [--noPVinv] [--evecDir <dir>]
+            [--noPVinv] [--evecDir <dir>] [--noEvecs] [--residuals]
 
       Nm      = Maximum size of approximation subspace.
       Nk      = Size of truncation subspace.
@@ -22,6 +22,9 @@
       --noPVinv = (Optional) compute PV^\dag M only; skip PV^{-1} M and its PV solves.
       --evecDir = (Optional) directory for the eigenvector files, e.g. on a staging disk;
                 default ${outDir}. With --M5 they go in ${evecDir}/M5_<M5>/.
+      --noEvecs = (Optional) do not write the _evecs files.
+      --residuals = (Optional) after the PV^\dag M solve, check every eigenvector in the job and
+                write PVdagM_krein.txt in the format of Example_pvdagm_krein.
 
     Output:
       ${outDir}/PVdagM_evals.txt = eigenvalues of PV^\dag M, one `$idx $eval $ritz` per line.
@@ -31,6 +34,10 @@
                                    read back with loadSubspace). Needs LIME.
       ${outDir}/PVinvM_evecs     = the same for PV^{-1} M.
       (The two _evecs files are written to ${evecDir} instead when --evecDir is given.)
+      ${outDir}/PVdagM_krein.txt = with --residuals, one line per eigenvector,
+        `$idx $theta_file $ritz_file $theta_RQ $resid $sigma`, complex numbers as (re,im):
+        theta_RQ = <R, A R> for the unit-normalized R;  resid = |A R - theta_RQ R|;
+        sigma = <R, G5R5 M R> / theta_RQ (the Krein signature for Shamir; a diagnostic for Mobius).
 
     Grid physics library, www.github.com/paboyle/Grid
 
@@ -153,6 +160,8 @@ int main (int argc, char ** argv)
   bool skipPVinv = GridCmdOptionExists(argv,argv+argc,"--noPVinv");   // PV^dag M only: no PV solves
   std::string evecDir = outDir;                                        // where the eigenvector files go
   if (GridCmdOptionExists(argv,argv+argc,"--evecDir")) evecDir = GridCmdOptionPayload(argv,argv+argc,"--evecDir");
+  bool saveEvecs = !GridCmdOptionExists(argv,argv+argc,"--noEvecs");    // the _evecs files are GB-scale
+  bool residuals = GridCmdOptionExists(argv,argv+argc,"--residuals");   // true residuals in the job
   RealD KStol    = 1e-8;   // Krylov-Schur tolerance
   RealD PVtol    = 1e-12;  // inner PV solve tolerance, well below KStol
 
@@ -216,9 +225,33 @@ int main (int argc, char ** argv)
     std::cout << GridLogMessage << "PV^dag M Krylov-Schur time: " << (t1-t0)/1.0e6 << " s" << std::endl;
     std::cout << GridLogMessage << "PV^dag M eigenvalues: " << std::endl << KSdag.getEvals() << std::endl;
     if (FGrid->IsBoss()) { writeEvals(KSdag, dir + "/PVdagM_evals.txt"); }
-    {
+    if (saveEvecs || residuals) {
       std::vector<LatticeFermionD> evecs = KSdag.getEvecs();
-      saveSubspace(evecs, edir + "/PVdagM_evecs");      // collective: every rank
+      if (saveEvecs) saveSubspace(evecs, edir + "/PVdagM_evecs");      // collective: every rank
+      if (residuals) {
+        // As Example_pvdagm_krein, on the eigenvectors still in memory
+        Eigen::VectorXcd   thetaKS = KSdag.getEvals();
+        std::vector<RealD> ritzKS  = KSdag.getRitzEstimates();
+        std::ofstream f;
+        if (FGrid->IsBoss()) { f.open(dir + "/PVdagM_krein.txt"); f << std::setprecision(16); }
+        LatticeFermionD AR(FGrid), MR(FGrid), GMR(FGrid);
+        for (int k = 0; k < (int)evecs.size(); k++) {
+          LatticeFermionD &R = evecs[k];
+          R = R * (1.0 / std::sqrt(norm2(R)));
+          PVdagM.Op(R, AR);
+          ComplexD thetaG = innerProduct(R, AR);
+          RealD    resid  = std::sqrt(norm2(AR - thetaG * R));
+          std::complex<double> theta = toStdCmplx(thetaG);
+          Ddwf.M(R, MR);
+          G5R5(GMR, MR);
+          std::complex<double> sigma = toStdCmplx(innerProduct(R, GMR)) / theta;
+          std::complex<double> thetaFile = thetaKS(k);
+          std::cout << GridLogMessage << "evec " << k << ": theta = " << theta << " (KS " << thetaFile
+                    << ", ritz " << ritzKS[k] << "), resid = " << resid << ", sigma = " << sigma << std::endl;
+          if (FGrid->IsBoss()) f << k << " " << thetaFile << " " << ritzKS[k] << " " << theta << " " << resid << " " << sigma << "\n";
+        }
+        if (FGrid->IsBoss()) f.close();
+      }
     }
 
     if (skipPVinv) continue;
@@ -230,7 +263,7 @@ int main (int argc, char ** argv)
     std::cout << GridLogMessage << "PV^-1 M Krylov-Schur time: " << (t3-t2)/1.0e6 << " s" << std::endl;
     std::cout << GridLogMessage << "PV^-1 M eigenvalues: " << std::endl << KSinv.getEvals() << std::endl;
     if (FGrid->IsBoss()) { writeEvals(KSinv, dir + "/PVinvM_evals.txt"); }
-    {
+    if (saveEvecs) {
       std::vector<LatticeFermionD> evecs = KSinv.getEvecs();
       saveSubspace(evecs, edir + "/PVinvM_evecs");      // collective: every rank
     }
