@@ -268,8 +268,14 @@ int main (int argc, char ** argv)
   //   CorrFineNstep     Mode perturbative, CorrPrecon mg: >0 sets the fine smoother's GCR steps in
   //                     the update's V-cycle only (the force solve keeps MultiGrid.FineSmoother);
   //                     0: the same smoother as the force solve
+  //   CorrOrthonormalize Mode perturbative, CorrPrecon mg: 1 orthonormalizes the basis after each
+  //                     update, before the rebuild: modified Gram-Schmidt in index order, done as
+  //                     V -> V L^{-dag} with V^dag V = L L^dag (Cholesky, from the update's Gram
+  //                     matrix; one basisRotate).  ran(P) does not depend on the basis chosen
+  //                     for span(V), so the rebuild gives the same coarse space; only the later
+  //                     updates see the change.  QHMC-ORTHO logs the Gram condition before it; 0: off
   int TwinUpdate = 0, TwinBaseline = 0, TwinBaselineEvery = 1, SolveMGEvery = 1, CorrIterations = 0, CorrProjectEnds = 0;
-  int CorrBlockProject = 0, KillAfterCaps = 0, CorrFineNstep = 0;
+  int CorrBlockProject = 0, KillAfterCaps = 0, CorrFineNstep = 0, CorrOrthonormalize = 0;
   {
     std::string pfile("");
     if( GridCmdOptionExists(argv,argv+argc,"--hmc-params") )
@@ -292,7 +298,7 @@ int main (int argc, char ** argv)
                                                              {"TwinBaselineEvery",&TwinBaselineEvery},{"SolveMGEvery",&SolveMGEvery},
                                                              {"CorrIterations",&CorrIterations},{"CorrProjectEnds",&CorrProjectEnds},
                                                              {"CorrBlockProject",&CorrBlockProject},{"KillAfterCaps",&KillAfterCaps},
-                                                             {"CorrFineNstep",&CorrFineNstep}});
+                                                             {"CorrFineNstep",&CorrFineNstep},{"CorrOrthonormalize",&CorrOrthonormalize}});
         for(auto &o : optional) if ( RD.push(o.first) ) { RD.pop(); read(RD,o.first,*o.second); }
         RD.pop();
       }
@@ -323,6 +329,7 @@ int main (int argc, char ** argv)
     GRID_ASSERT( CorrBlockProject>=0 && CorrBlockProject<=2 && (!CorrBlockProject || (P.Mode=="perturbative" && P.CorrPrecon=="mg")) );
     GRID_ASSERT( KillAfterCaps>=0 );
     GRID_ASSERT( CorrFineNstep>=0 && (!CorrFineNstep || (P.Mode=="perturbative" && P.CorrPrecon=="mg")) );
+    GRID_ASSERT( CorrOrthonormalize>=0 && CorrOrthonormalize<=1 && (!CorrOrthonormalize || (P.Mode=="perturbative" && P.CorrPrecon=="mg")) );
     std::cout << GridLogMessage << "QuenchedHMCDriver parameters ("
               << (pfile.length() ? pfile : std::string("defaults")) << "):" << std::endl;
     std::cout << P << std::endl;
@@ -330,7 +337,7 @@ int main (int argc, char ** argv)
               << " TwinBaselineEvery " << TwinBaselineEvery << " SolveMGEvery " << SolveMGEvery
               << " CorrIterations " << CorrIterations << " CorrProjectEnds " << CorrProjectEnds
               << " CorrBlockProject " << CorrBlockProject << " KillAfterCaps " << KillAfterCaps
-              << " CorrFineNstep " << CorrFineNstep << std::endl;
+              << " CorrFineNstep " << CorrFineNstep << " CorrOrthonormalize " << CorrOrthonormalize << std::endl;
   }
 
   Coordinate latt = GridDefaultLatt();
@@ -678,6 +685,12 @@ int main (int argc, char ** argv)
           << " rq_re " << BasisList(rq_re) << " rq_im " << BasisList(rq_im)
           << " ritz_re " << BasisList(ritz_re) << " ritz_im " << BasisList(ritz_im)
           << " gsrq_re " << BasisList(gsrq_re) << " gsrq_im " << BasisList(gsrq_im);
+    {   // the eigenvalues of V^dag V, ascending: several small ones would mean the vectors collapse onto fewer directions
+      Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> es(0.5*(GV + GV.adjoint()),Eigen::EigenvaluesOnly);
+      std::vector<RealD> geig(GV.rows());
+      for (int k = 0; k < GV.rows(); k++) geig[k] = es.eigenvalues()(k);
+      lists << " gram_eig " << BasisList(geig);
+    }
     if ( DiagRef.size() ) {
       Eigen::MatrixXcd C  = BasisCrossGram(DiagRef,V);
       std::vector<RealD> cosv = PrincipalCosines(DiagGW,GV,C);
@@ -1056,6 +1069,24 @@ int main (int argc, char ** argv)
                 << " wfull " << (CorrProjectEnds ? wfull : wratio)
                 << " solve_resid_perp " << rperp
                 << " free_solver_MB " << mem_solver << " free_batch_MB " << FreeDeviceMB() << std::endl;
+    }
+    // CorrOrthonormalize: V -> V L^{-dag}, V^dag V = L L^dag, which is modified Gram-Schmidt in index
+    // order.  basisRotate sets V[j] <- sum_k Qt(j,k) V[k] in place, so Qt(j,k) = (L^{-dag})_{kj}
+    // = conj((L^{-1})_{jk}), lower triangular
+    if ( CorrOrthonormalize ) {
+      RealD t_ortho = -usecond();
+      for(int j=NBASIS-P.CorrNrhs;j<NBASIS;j++) GramColumn(j);   // the last batch's columns, skipped above
+      Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> es(GramV,Eigen::EigenvaluesOnly);
+      RealD gmin = es.eigenvalues().minCoeff(), gmax = es.eigenvalues().maxCoeff();
+      Eigen::LLT<Eigen::MatrixXcd> L(GramV);
+      GRID_ASSERT( L.info()==Eigen::Success );
+      Eigen::MatrixXcd Linv = L.matrixL().solve(Eigen::MatrixXcd::Identity(NBASIS,NBASIS));
+      KSCoeffMat Qt(NBASIS);
+      for(int j=0;j<NBASIS;j++) for(int k=0;k<NBASIS;k++) Qt(j,k) = ComplexD(Linv(j,k).real(),-Linv(j,k).imag());
+      basisRotate(V,Qt,0,NBASIS,0,NBASIS,NBASIS);
+      t_ortho += usecond();
+      std::cout << GridLogMessage << "QHMC-ORTHO traj " << traj << " step " << step << " gram_cond " << gmax/gmin
+                << " gram_min " << gmin << " gram_max " << gmax << " seconds " << t_ortho/1.0e6 << std::endl;
     }
     std::cout << GridLogMessage << "QHMC-UPDATE-RESID traj " << traj << " step " << step << " iterations " << steps
               << " resid " << std::sqrt(rsum/bsum) << " max " << *std::max_element(resid.begin(),resid.end())
