@@ -41,6 +41,9 @@ Author: Peter Boyle <pboyle@bnl.gov>
 //   --krein                 Krein Petrov-Galerkin coarsening on the same basis
 //   --leftbasis [--pv-tol t] Galerkin on the left basis eta V (eta v = PV^{-1} G5R5 v),
 //                           on {V[:n/2], eta V[:n/2]}, and on V[:n/2], same sources
+//   --nosolvebasis          Galerkin on the no-solve left basis G5R5 M V (= eta A V), same sources
+//   --etapg [--pg-tol t]    Petrov-Galerkin on V with restriction (eta P)^dag: coarse operator
+//                           P^dag G5R5 M P, residual restricted as P^dag eta r (one PV solve, tol t)
 // examples/Makefile.am builds the fp32-coarse and fp32-dense-inversion
 // variants below as their own binaries.
 //
@@ -131,6 +134,66 @@ void BasisNulliness(AOp &A, std::vector<Field> &basis, const std::string &label)
             << " nul_R " << snR/n << " nul_L " << snL/n << std::endl;
 }
 
+// Petrov-Galerkin with prolongator P and restriction W^dag = (eta P)^dag, Shamir.
+// eta = G5R5 PV^{-dag} = PV^{-1} G5R5 is Hermitian, so W^dag = P^dag eta and
+//   W^dag A P = P^dag eta PV^dag M P = P^dag G5R5 M P :
+// the coarse operator is the Galerkin coarsening of the Hermitian G5R5 M (Op below, no
+// solve), and the residual is restricted as P^dag (eta r) (Restrict, one red-black PV
+// solve to tolerance tol per residual).  Restrict runs inside the V-cycle, so the PV
+// solve follows the preconditioner's halo policy.
+template<class Matrix,class Field>
+class EtaPGOperator : public LinearOperatorBase<Field> {
+  Matrix &_Mat;
+  Matrix &_PV;
+  ConjugateGradient<Field>                PVCG;
+  SchurRedBlackDiagTwoSolve<Field>        PVSchur;
+  PauliVillarsSolverRBprec<Field,SchurRedBlackDiagTwoSolve<Field>> PVinv;
+public:
+  RealD    TimeRestrict = 0.0;   // s, summed over calls
+  uint64_t Restricts    = 0;
+  uint64_t CGIterations = 0;
+  EtaPGOperator(Matrix &Mat,Matrix &PV,RealD tol)
+    : _Mat(Mat),_PV(PV),PVCG(tol,10000),PVSchur(PVCG),PVinv(PVSchur) {};
+  void ResetCounters(void) { TimeRestrict=0.0; Restricts=0; CGIterations=0; }
+  void SloppyComms(int sloppy)
+  {
+    _Mat.SloppyComms(sloppy);
+    _PV.SloppyComms(sloppy);
+  }
+  void OpDiag (const Field &in, Field &out)                 { GRID_ASSERT(0); }
+  void OpDir  (const Field &in, Field &out,int dir,int disp) { GRID_ASSERT(0); }
+  void OpDirAll  (const Field &in, std::vector<Field> &out)  { GRID_ASSERT(0); };
+  // out = eta in = PV^{-1} G5R5 in
+  void Restrict(const Field &in, Field &out)
+  {
+    Field g(in.Grid());
+    G5R5(g,in);
+    out = Zero();
+    GridStopWatch w; w.Start();
+    PVinv(_PV,g,out);
+    w.Stop();
+    TimeRestrict += w.useconds()/1.0e6;
+    Restricts++;
+    CGIterations += PVCG.IterationsToComplete;
+  }
+  // out = G5R5 M in
+  void Op     (const Field &in, Field &out)
+  {
+    Field tmp(in.Grid());
+    _Mat.M(in,tmp);
+    G5R5(out,tmp);
+  }
+  void AdjOp  (const Field &in, Field &out) { Op(in,out); }   // Hermitian
+  void HermOpAndNorm(const Field &in, Field &out,RealD &n1,RealD &n2)
+  {
+    Op(in,out);
+    ComplexD d=innerProduct(in,out);
+    n1=real(d);
+    n2=norm2(out);
+  }
+  void HermOp(const Field &in, Field &out) { Op(in,out); }
+};
+
 int main (int argc, char ** argv)
 {
   Grid_init(&argc,&argv);
@@ -179,6 +242,22 @@ int main (int argc, char ** argv)
   if ( GridCmdOptionExists(argv,argv+argc,"--pv-tol") ) {
     std::string arg = GridCmdOptionPayload(argv,argv+argc,"--pv-tol");
     GridCmdOptionFloat(arg,pvtol);
+  }
+  // --nosolvebasis: after the Galerkin solve(s) on V, Galerkin solve(s) on the no-solve
+  //   left images G5R5 M V (one M matvec per vector), the same sources.
+  bool nosolvebasis = GridCmdOptionExists(argv,argv+argc,"--nosolvebasis");
+  if ( nosolvebasis ) GRID_ASSERT( !krein && !leftbasis && P.MobiusB == 1.0 && P.MobiusC == 0.0 );
+  // --etapg: after the Galerkin solve(s) on V, the eta Petrov-Galerkin solve(s) on the same
+  //   basis and sources (EtaPGOperator above).  PV solve tolerance --pg-tol.
+  bool etapg = GridCmdOptionExists(argv,argv+argc,"--etapg");
+  RealD pgtol = 1e-3;
+  if ( GridCmdOptionExists(argv,argv+argc,"--pg-tol") ) {
+    std::string arg = GridCmdOptionPayload(argv,argv+argc,"--pg-tol");
+    GridCmdOptionFloat(arg,pgtol);
+  }
+  if ( etapg ) {
+    GRID_ASSERT( !krein && !leftbasis && P.MobiusB == 1.0 && P.MobiusC == 0.0 );
+    GRID_ASSERT( P.MultiGrid.Setup.FinePrecision == MGPrecision::fp64 );  // hook is on the fp64 V-cycle only
   }
   if ( leftbasis ) {
     GRID_ASSERT( !krein );
@@ -254,8 +333,8 @@ int main (int argc, char ** argv)
             << setupTimer.Elapsed() << ", per vector "
             << setupTimer.useconds()/1.0e6/NBASIS << " s" << std::endl;
   if ( krein ) KreinBasisNulliness(PVdagM, KreinOp, Coarsening.rawNull);
-  if ( leftbasis ) BasisNulliness(PVdagM, Coarsening.rawNull, "right");
-  Coarsening.Coarsen(PVdagM, krein || leftbasis);   // keep the basis for the later coarsenings
+  if ( leftbasis || nosolvebasis ) BasisNulliness(PVdagM, Coarsening.rawNull, "right");
+  Coarsening.Coarsen(PVdagM, krein || leftbasis || nosolvebasis || etapg);   // keep the basis for the later coarsenings
   Coarsening.BuildDenseBottom();
   Coarsening.CertifyCoarsening(PVdagM);
 
@@ -268,15 +347,17 @@ int main (int argc, char ** argv)
     for(int r=0;r<nr;r++) gaussian(RNG5,src[r]);
     return src;
   };
-  // src by value: the Krein solve reuses the Galerkin solve's sources
-  auto RunSolve = [&](auto &C, std::vector<LatticeFermionD> src, KreinOp_t *K)
+  // src by value: the Petrov-Galerkin solves reuse the Galerkin solve's sources.
+  // R, if set, is the fine map applied to each residual before P^dag (W^dag = P^dag R).
+  typedef std::function<void(const LatticeFermionD &,LatticeFermionD &)> FineMap_t;
+  auto RunSolve = [&](auto &C, std::vector<LatticeFermionD> src, FineMap_t R)
   {
     typedef std::remove_reference_t<decltype(C)> C_t;
     int nr = src.size();
     PVdagMMultiGridSolver<MobiusFermionD,MobiusFermionF,C_t> Solver(Ddwf,Dpv,DdwfF,DpvF,C,P.MultiGrid,nr);
-    if ( K ) Solver.ThreeLevelPrecon.PreRestrict = [K](std::vector<LatticeFermionD> &res){
+    if ( R ) Solver.ThreeLevelPrecon.PreRestrict = [R](std::vector<LatticeFermionD> &res){
       LatticeFermionD t(res[0].Grid());
-      for(auto &x : res){ K->Restrict(x,t); x = t; }
+      for(auto &x : res){ R(x,t); x = t; }
     };
     std::vector<LatticeFermionD> sol(nr,FGrid);
     for(int r=0;r<nr;r++) sol[r]=Zero();
@@ -296,8 +377,57 @@ int main (int argc, char ** argv)
     CoarseningK.Coarsen(KreinOp);
     CoarseningK.BuildDenseBottom();
     CoarseningK.CertifyCoarsening(KreinOp);
-    RunSolve(CoarseningK, srcN, &KreinOp);
-    if ( P.SolveSingleRHS && P.Nrhs != 1 ) RunSolve(CoarseningK, src1, &KreinOp);
+    FineMap_t KR = [&](const LatticeFermionD &a, LatticeFermionD &b){ KreinOp.Restrict(a,b); };
+    RunSolve(CoarseningK, srcN, KR);
+    if ( P.SolveSingleRHS && P.Nrhs != 1 ) RunSolve(CoarseningK, src1, KR);
+  }
+
+  auto RunBasis = [&](auto &C, std::vector<LatticeFermionD> basis, const std::string &label)
+  {
+    std::cout << GridLogMessage << "=============== Galerkin on the " << label
+              << " basis (" << basis.size() << " vectors) ===============" << std::endl;
+    // Galerkin depends only on span(basis); the coarsening's Gram guard expects it
+    // globally orthonormal, as CreateSubspaceGCR leaves the right basis.  eta is not
+    // unitary, so eta V and the paired set are not: orthonormalise as GlobalOrthonormalise.
+    for(auto &x : basis) x = x * (1.0/std::sqrt(norm2(x)));
+    for(int i=0;i<(int)basis.size();i++){
+      basisOrthogonalize(basis,basis[i],i);
+      basis[i] = basis[i] * (1.0/std::sqrt(norm2(basis[i])));
+    }
+    C.rawNull = std::move(basis);
+    C.Coarsen(PVdagM);
+    C.BuildDenseBottom();
+    C.CertifyCoarsening(PVdagM);
+    RunSolve(C, srcN, nullptr);
+    if ( P.SolveSingleRHS && P.Nrhs != 1 ) RunSolve(C, src1, nullptr);
+  };
+
+  if ( etapg ) {
+    std::cout << GridLogMessage << "=============== eta Petrov-Galerkin coarsening, PV tol " << pgtol
+              << " ===============" << std::endl;
+    EtaPGOperator<MobiusFermionD,LatticeFermionD> EtaOp(Ddwf,Dpv,pgtol);
+    Coarsening_t CoarseningE(CGrids, FGridsF, P.MultiGrid.Setup);
+    CoarseningE.rawNull = Coarsening.rawNull;          // copy: --nosolvebasis may still need it
+    CoarseningE.Coarsen(EtaOp);
+    CoarseningE.BuildDenseBottom();
+    CoarseningE.CertifyCoarsening(EtaOp);
+    FineMap_t ER = [&](const LatticeFermionD &a, LatticeFermionD &b){ EtaOp.Restrict(a,b); };
+    auto Report = [&](const std::string &which){
+      std::cout << GridLogMessage << "ETAPG RESTRICT " << which << ": " << EtaOp.Restricts << " PV solves, "
+                << EtaOp.TimeRestrict << " s, mean CG iterations "
+                << (EtaOp.Restricts ? (RealD)EtaOp.CGIterations/EtaOp.Restricts : 0.0) << std::endl;
+      EtaOp.ResetCounters();
+    };
+    RunSolve(CoarseningE, srcN, ER); Report("Nrhs " + std::to_string(P.Nrhs));
+    if ( P.SolveSingleRHS && P.Nrhs != 1 ) { RunSolve(CoarseningE, src1, ER); Report("Nrhs 1"); }
+  }
+
+  if ( nosolvebasis ) {
+    std::vector<LatticeFermionD> ns(NBASIS,FGrid);
+    for(int k=0;k<NBASIS;k++) KreinOp.EtaA(Coarsening.rawNull[k],ns[k]);   // G5R5 M v_k
+    Coarsening.DiscardBasis();
+    BasisNulliness(PVdagM, ns, "nosolve");
+    Coarsening_t C(CGrids, FGridsF, P.MultiGrid.Setup); RunBasis(C, ns, "no-solve G5R5 M V");
   }
 
   if ( leftbasis ) {
@@ -324,26 +454,6 @@ int main (int argc, char ** argv)
     }
     std::cout << GridLogMessage << "PV MAP total " << tsum << " s, per vector " << tsum/NBASIS << " s" << std::endl;
     BasisNulliness(PVdagM, left, "left");
-
-    auto RunBasis = [&](auto &C, std::vector<LatticeFermionD> basis, const std::string &label)
-    {
-      std::cout << GridLogMessage << "=============== Galerkin on the " << label
-                << " basis (" << basis.size() << " vectors) ===============" << std::endl;
-      // Galerkin depends only on span(basis); the coarsening's Gram guard expects it
-      // globally orthonormal, as CreateSubspaceGCR leaves the right basis.  eta is not
-      // unitary, so eta V and the paired set are not: orthonormalise as GlobalOrthonormalise.
-      for(auto &x : basis) x = x * (1.0/std::sqrt(norm2(x)));
-      for(int i=0;i<(int)basis.size();i++){
-        basisOrthogonalize(basis,basis[i],i);
-        basis[i] = basis[i] * (1.0/std::sqrt(norm2(basis[i])));
-      }
-      C.rawNull = std::move(basis);
-      C.Coarsen(PVdagM);
-      C.BuildDenseBottom();
-      C.CertifyCoarsening(PVdagM);
-      RunSolve(C, srcN, nullptr);
-      if ( P.SolveSingleRHS && P.Nrhs != 1 ) RunSolve(C, src1, nullptr);
-    };
     { Coarsening_t C(CGrids, FGridsF, P.MultiGrid.Setup); RunBasis(C, left, "left eta V"); }
     {
       std::vector<LatticeFermionD> mix(right.begin(), right.begin()+h);

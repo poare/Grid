@@ -29,6 +29,14 @@
         theta_RQ = <R, A R> for the unit-normalized R;  resid = |A R - theta_RQ R|;
         sigma = <R, G5R5 M R> / theta_RQ.
 
+    Log only, one NOSOLVE line per eigenvector: the no-solve left image
+    u = G5R5 M R / |G5R5 M R| (= eta A R, so exactly eta R up to normalization for an
+    exact eigenvector). For Shamir A^dag eta R = eta A R = theta eta R, so u should be a
+    left eigenvector of A at theta*: reported are
+        lres  = |A^dag u - theta_RQ u|   (left-eigenvector residual),
+        nul_L = |A^dag u|,  nul_R = |A u|,
+    to set against resid / |theta_RQ|, the size the right-eigenvector error suggests.
+
     Grid physics library, www.github.com/paboyle/Grid
 
     Source file: ./examples/Example_pvdagm_krein.cc
@@ -139,7 +147,7 @@ int main (int argc, char ** argv)
     f.open(outDir + "/PVdagM_krein.txt");
     f << std::setprecision(16);
   }
-  LatticeFermionD AR(FGrid), MR(FGrid), GMR(FGrid);
+  LatticeFermionD AR(FGrid), MR(FGrid), GMR(FGrid), u(FGrid), Au(FGrid);
   for (int k = 0; k < Nk; k++) {
     LatticeFermionD &R = evecs[k];
     R = R * (1.0 / std::sqrt(norm2(R)));
@@ -155,6 +163,17 @@ int main (int argc, char ** argv)
 
     std::cout << GridLogMessage << "evec " << k << ": theta = " << theta << " (file " << thetaFile[k]
               << ", ritz " << ritzFile[k] << "), resid = " << resid << ", sigma = " << sigma << std::endl;
+
+    // No-solve left image u = G5R5 M R, unit
+    u = GMR * (1.0 / std::sqrt(norm2(GMR)));
+    PVdagM.AdjOp(u, Au);
+    RealD nulL = std::sqrt(norm2(Au));
+    RealD lres = std::sqrt(norm2(Au - thetaG * u));
+    PVdagM.Op(u, Au);
+    RealD nulR = std::sqrt(norm2(Au));
+    std::cout << GridLogMessage << "NOSOLVE " << k << " theta " << theta << " resid " << resid
+              << " resid/|theta| " << resid/std::abs(theta) << " lres " << lres
+              << " nul_L " << nulL << " nul_R " << nulR << std::endl;
     if (FGrid->IsBoss()) {
       f << k << " " << thetaFile[k] << " " << ritzFile[k] << " " << theta << " " << resid << " " << sigma << "\n";
     }
