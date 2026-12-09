@@ -102,6 +102,8 @@ public:
  * for a basis V that need not be orthonormal. The Gram matrix is Cholesky
  * factored once at construction; applying Q costs N inner products and one
  * linear combination. V is held by reference and must outlive the projector.
+ * The Gram matrix is either computed here, N(N+1)/2 single inner products, or
+ * passed in by a caller that keeps it up to date.
  */
 template<class Field>
 class SpanProjector {
@@ -113,7 +115,6 @@ class SpanProjector {
 public:
   SpanProjector(std::vector<Field> &V) : _V(V) {
     int nn = _V.size();
-    for (auto &v : _V) _Vp.push_back(&v);
     Eigen::MatrixXcd G(nn,nn);
     for (int i = 0; i < nn; i++) {
       for (int j = i; j < nn; j++) {
@@ -121,6 +122,18 @@ public:
         G(j,i) = std::conj(G(i,j));
       }
     }
+    Factor(G);
+  }
+
+  /** From G = V^dag V, computed by the caller */
+  SpanProjector(std::vector<Field> &V, const Eigen::MatrixXcd &G) : _V(V) {
+    assert(G.rows() == (int)_V.size() && G.cols() == (int)_V.size());
+    Factor(G);
+  }
+
+private:
+  void Factor(const Eigen::MatrixXcd &G) {
+    for (auto &v : _V) _Vp.push_back(&v);
     Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> es(G,Eigen::EigenvaluesOnly);
     RealD lmin = es.eigenvalues().minCoeff(), lmax = es.eigenvalues().maxCoeff();
     _Cond = (lmin > 0.0) ? lmax / lmin : INFINITY;
@@ -128,6 +141,7 @@ public:
     _Ok = (_LLT.info() == Eigen::Success) && std::isfinite(_Cond);
   }
 
+public:
   bool  Ok()           const { return _Ok; }
   RealD GramCondition() const { return _Cond; }
 

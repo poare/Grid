@@ -906,6 +906,25 @@ int main (int argc, char ** argv)
     // V for each batch, so later batches project off a span in which earlier
     // vectors have already moved by O(eps).  w is O(eps), so this changes it at
     // O(eps^2), inside the first-order update.
+    // Q is factored from GramV = V^dag V, which is kept current across the
+    // batches: computed once per update (one innerProductMulti per vector),
+    // then only the columns of the vectors the last batch changed.  Building
+    // Q from V directly would take N(N+1)/2 single reductions per batch.
+    Eigen::MatrixXcd GramV(NBASIS,NBASIS);
+    std::vector<const LatticeFermionD *> Vp;
+    for(auto &v : V) Vp.push_back(&v);
+    auto GramColumn = [&](int j) {
+      std::vector<ComplexD> ip;
+      innerProductMulti(ip,Vp,V[j]);   // ip[i] = <V_i, V_j>
+      for(int i=0;i<NBASIS;i++){
+        GramV(i,j) = ip[i];
+        GramV(j,i) = std::conj(GramV(i,j));
+      }
+      GramV(j,j) = GramV(j,j).real();
+    };
+    RealD t_gram = -usecond(), t_y = 0.0;   // init: GramV and Q; y = dA v and its projections
+    for(int j=0;j<NBASIS;j++) GramColumn(j);
+    t_gram += usecond();
     std::vector<LatticeFermionD> rhs(P.CorrNrhs,FGrid), w(P.CorrNrhs,FGrid), vold(P.CorrNrhs,FGrid);
     LatticeFermionD Aold(FGrid);
     RealD steps = 0.0;
@@ -923,10 +942,12 @@ int main (int argc, char ** argv)
     };
     RealD t_qb = 0.0;
     for(int b0=0;b0<NBASIS;b0+=P.CorrNrhs){
-      t_rhs -= usecond();
-      SpanProjector<LatticeFermionD> Q(V);
+      t_gram -= usecond();
+      SpanProjector<LatticeFermionD> Q(V,GramV);
       GRID_ASSERT( Q.Ok() );
+      t_gram += usecond();
       ProjectedLinearOperator<LatticeFermionD> QAQ(Q,Acorr);
+      t_y -= usecond();
       for(int r=0;r<P.CorrNrhs;r++){
         vold[r] = V[b0+r];
         CountedPVdagM.Op(vold[r],rhs[r]);
@@ -935,7 +956,7 @@ int main (int argc, char ** argv)
         if ( CorrProjectEnds<2 ) Q.Complement(rhs[r],rhs[r]);   // 2, 3: the unprojected dA v
       }
       if ( CorrBlockProject==2 ) BlockComplement(rhs,w);       // w is scratch: the solve starts from zero
-      t_rhs += usecond();
+      t_y += usecond();
       RealD t_batch = -usecond();
       RealD batch_steps = 0.0;
       if ( P.CorrPrecon=="mg" ) {
@@ -1023,6 +1044,11 @@ int main (int argc, char ** argv)
         V[b0+r] = vold[r] - w[r];
         V[b0+r] = V[b0+r]*std::pow(norm2(V[b0+r]),-0.5);
       }
+      if ( b0+P.CorrNrhs < NBASIS ) {   // the next batch's Q: the columns of the vectors just changed
+        t_gram -= usecond();
+        for(int r=0;r<P.CorrNrhs;r++) GramColumn(b0+r);
+        t_gram += usecond();
+      }
       std::cout << GridLogMessage << "QHMC-CORRECT traj " << traj << " step " << step << " first " << b0
                 << " steps " << batch_steps << " seconds " << t_batch << " wratio " << wratio
                 << " resid " << std::sqrt(rbatch/bbatch) << " rhs_norm2 " << bbatch
@@ -1035,12 +1061,14 @@ int main (int argc, char ** argv)
               << " resid " << std::sqrt(rsum/bsum) << " max " << *std::max_element(resid.begin(),resid.end())
               << " list " << BasisList(resid) << BasisStat("outside",outside)
               << " outside_list " << BasisList(outside) << std::endl;
-    // Seconds summed over the batches.  rhs: Q and its Gram, and Q dA v; gcr: the solves,
+    t_rhs = t_gram + t_y;
+    // Seconds summed over the batches.  rhs: the init, init_gram (GramV and Q) plus init_y
+    // (y = dA v, two applications of A per vector, and Q y); gcr: the solves,
     // of which vcycle, operator (A) and the Q after each are timed (CorrProjectEnds: q_precon
     // is the one Q on w); other: the rest of the GCR
     if ( P.CorrPrecon=="mg" )
       std::cout << GridLogMessage << "QHMC-UPDATE-TIME traj " << traj << " step " << step << " iterations " << steps
-                << " rhs " << t_rhs/1.0e6 << " gcr " << t_gcr << " vcycle " << t_M/1.0e6 << " operator " << t_A/1.0e6
+                << " rhs " << t_rhs/1.0e6 << " init_gram " << t_gram/1.0e6 << " init_y " << t_y/1.0e6 << " gcr " << t_gcr << " vcycle " << t_M/1.0e6 << " operator " << t_A/1.0e6
                 << " q_precon " << t_QM/1.0e6 << " q_operator " << t_QA/1.0e6
                 << " other " << t_gcr-(t_M+t_A+t_QM+t_QA)/1.0e6 << " q_block " << t_qb/1.0e6
                 << VcycleParts(Solver->ThreeLevelPrecon) << std::endl;
