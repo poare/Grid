@@ -293,8 +293,8 @@ int main (int argc, char ** argv)
   //                     the directions of the raw basis on a block whose normalised block-Gram
   //                     eigenvalue is below this with fresh content (QHMC-REPAIR, below); 0: off
   //   BlockRepairVectors  fresh vectors, and the most directions replaced per block (default 2)
-  //   BlockRepairSource   0: MG sweeps f <- (1 - M A) f from noise; 1: PV^{-dag} v of the best basis vectors
-  //   BlockRepairRounds   BlockRepairSource 0: the sweeps (default 3)
+  //   BlockRepairSource   0: MG sweeps f <- (1 - M A) f from noise; 1: Krylov inverse iteration from noise
+  //   BlockRepairRounds   the sweeps (source 0) or inverse-iteration rounds (source 1) (default 3)
   int TwinUpdate = 0, TwinBaseline = 0, TwinBaselineEvery = 1, SolveMGEvery = 1, CorrIterations = 0, CorrProjectEnds = 0;
   int CorrBlockProject = 0, KillAfterCaps = 0, CorrFineNstep = 0, CorrOrthonormalize = 0, CorrCompare = 0;
   int DiagCoarseEig = 0;
@@ -687,9 +687,10 @@ int main (int argc, char ** argv)
   //   BlockRepairSource 0  Gaussian, then BlockRepairRounds sweeps of the MG on
   //                        A x = 0, f <- (1 - M A) f renormalised: what survives
   //                        is the error the current MG reduces least
-  //   BlockRepairSource 1  PV^{-dag} v = PV (PV^dag PV)^{-1} v for the basis vectors
-  //                        with the smallest |<v|A v>|/|v|^2 (CG to 1e-6; no
-  //                        G5R5 identity, so Mobius is fine)
+  //   BlockRepairSource 1  Gaussian, then BlockRepairRounds rounds of inverse
+  //                        iteration f <- A^{-1} f by unpreconditioned GCR(10,10) to
+  //                        5e-4, as the setup and the diagnostic test vectors
+  //                        (BasisTestVectors; bracketed by QHMC-TESTGEN lines)
   // On each block f_q is projected off span{V_b D_b^{-1/2} g_k : lambda_k >= tau}
   // and off the earlier f_p, normalised on b to fhat_q, and replaces direction q:
   //   v_j <- v_j + sqrt(D_jj) conj(g_q,j) fhat_q,
@@ -699,7 +700,7 @@ int main (int argc, char ** argv)
   // The vectors are then renormalised.  QHMC-REPAIR: blocks (with a direction
   // below tau), dirs (replaced), beyond (below tau, past BlockRepairVectors),
   // skipped; ratio_min/med, |P f|_b/|f|_b over the replaced pairs; rho, |f| after
-  // each sweep per vector (source 0); pv_src, pv_iters (source 1); lmin quantiles
+  // each sweep per vector (source 0); lmin quantiles
   // (p0,p10,p50) and the ten lowest-lmin blocks before and after; seconds.
   //////////////////////////////////////////////////////////////////////
   GridParallelRNG RNGrepair(FGrid); RNGrepair.SeedFixedIntegers({35,36,37,38});   // BlockRepair only
@@ -742,7 +743,7 @@ int main (int argc, char ** argv)
     BlockGrid->GlobalSum(nblocks);
     BlockGrid->GlobalSum(nbeyond);
     t_gram += usecond();
-    std::vector<RealD> ratios, pvsrc, pviters;
+    std::vector<RealD> ratios;
     std::vector<std::vector<RealD> > rho(m);
     std::vector<RealD> lq1 = lq0;
     std::string worst1 = worst0;
@@ -765,23 +766,7 @@ int main (int argc, char ** argv)
           }
         }
       } else {
-        LatticeFermionD Av(FGrid), z(FGrid);
-        std::vector<std::pair<RealD,int> > rq(n);
-        for(int j=0;j<n;j++){
-          PVdagM.Op(V[j],Av);
-          rq[j] = std::make_pair((RealD)(abs(innerProduct(V[j],Av))/norm2(V[j])),j);
-        }
-        std::partial_sort(rq.begin(),rq.begin()+m,rq.end());
-        MdagMLinearOperator<MobiusFermionD,LatticeFermionD> PVdagPV(Dpv);
-        ConjugateGradient<LatticeFermionD> CGpv(1.0e-6,100000,false);
-        for(int q=0;q<m;q++){
-          z = Zero();
-          CGpv(PVdagPV,V[rq[q].second],z);
-          Dpv.M(z,f[q]);
-          f[q] = f[q]*std::pow(norm2(f[q]),-0.5);
-          pvsrc.push_back(rq[q].second);
-          pviters.push_back(CGpv.IterationsToComplete);
-        }
+        BasisTestVectors<LatticeFermionD,LatticeFermionD>(f,std::vector<int>({BlockRepairRounds}),PVdagM,FGrid,RNGrepair);
       }
       t_fresh += usecond();
       // Project, then replace
@@ -870,11 +855,9 @@ int main (int argc, char ** argv)
     for(int q=0;q<m;q++) rs << (q ? ";" : "") << BasisList(rho[q]);
     t_all = (t_all+usecond())/1.0e6;
     std::cout << GridLogMessage << "QHMC-REPAIR traj " << traj << " step " << step << " tau " << tau
-              << " source " << (BlockRepairSource ? "pv" : "mg") << " blocks " << nblocks << " dirs " << ndirs
+              << " source " << (BlockRepairSource ? "krylov" : "mg") << " blocks " << nblocks << " dirs " << ndirs
               << " beyond " << nbeyond << " skipped " << nskip << " ratio_min " << rq[0] << " ratio_med " << rq[1]
               << " rho " << (BlockRepairSource ? std::string("-") : rs.str())
-              << " pv_src " << (pvsrc.size() ? BasisList(pvsrc) : std::string("-"))
-              << " pv_iters " << (pviters.size() ? BasisList(pviters) : std::string("-"))
               << " lmin_before " << BasisList(lq0) << " lmin_after " << BasisList(lq1)
               << " worst_before " << worst0 << " worst_after " << worst1
               << " seconds " << t_all << " gram " << t_gram/1.0e6 << " fresh " << t_fresh/1.0e6
