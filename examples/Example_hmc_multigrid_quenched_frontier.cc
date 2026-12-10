@@ -285,8 +285,13 @@ int main (int argc, char ** argv)
   //                     the principal angles between the three spans; the run continues from the
   //                     first-order update.  QHMC-CORRECT then also logs kappa = |Q dA w|/|Q dA v| per
   //                     batch, the dropped term relative to the kept one.  0: off
+  //   DiagCoarseEig     RunMultiGrid 1: >0 finds that many eigenvalues of the coarse operator
+  //                     A_c = P^dag A P with the smallest real part, by Krylov-Schur at Nrhs 1,
+  //                     after the setup and after each rebuild on a DiagEvery step
+  //                     (QHMC-COARSE-EIG); 0: off
   int TwinUpdate = 0, TwinBaseline = 0, TwinBaselineEvery = 1, SolveMGEvery = 1, CorrIterations = 0, CorrProjectEnds = 0;
   int CorrBlockProject = 0, KillAfterCaps = 0, CorrFineNstep = 0, CorrOrthonormalize = 0, CorrCompare = 0;
+  int DiagCoarseEig = 0;
   {
     std::string pfile("");
     if( GridCmdOptionExists(argv,argv+argc,"--hmc-params") )
@@ -310,7 +315,7 @@ int main (int argc, char ** argv)
                                                              {"CorrIterations",&CorrIterations},{"CorrProjectEnds",&CorrProjectEnds},
                                                              {"CorrBlockProject",&CorrBlockProject},{"KillAfterCaps",&KillAfterCaps},
                                                              {"CorrFineNstep",&CorrFineNstep},{"CorrOrthonormalize",&CorrOrthonormalize},
-                                                             {"CorrCompare",&CorrCompare}});
+                                                             {"CorrCompare",&CorrCompare},{"DiagCoarseEig",&DiagCoarseEig}});
         for(auto &o : optional) if ( RD.push(o.first) ) { RD.pop(); read(RD,o.first,*o.second); }
         RD.pop();
       }
@@ -344,6 +349,7 @@ int main (int argc, char ** argv)
     GRID_ASSERT( CorrOrthonormalize>=0 && CorrOrthonormalize<=1 && (!CorrOrthonormalize || (P.Mode=="perturbative" && P.CorrPrecon=="mg")) );
     GRID_ASSERT( CorrCompare>=0 && CorrCompare<=1 && (!CorrCompare || (P.Mode=="perturbative" && P.CorrPrecon=="mg" && P.CorrOperator=="old"
                                                                        && CorrProjectEnds==0 && !CorrBlockProject && !CorrOrthonormalize)) );
+    GRID_ASSERT( DiagCoarseEig>=0 && (!DiagCoarseEig || P.RunMultiGrid) );
     std::cout << GridLogMessage << "QuenchedHMCDriver parameters ("
               << (pfile.length() ? pfile : std::string("defaults")) << "):" << std::endl;
     std::cout << P << std::endl;
@@ -352,7 +358,7 @@ int main (int argc, char ** argv)
               << " CorrIterations " << CorrIterations << " CorrProjectEnds " << CorrProjectEnds
               << " CorrBlockProject " << CorrBlockProject << " KillAfterCaps " << KillAfterCaps
               << " CorrFineNstep " << CorrFineNstep << " CorrOrthonormalize " << CorrOrthonormalize
-              << " CorrCompare " << CorrCompare << std::endl;
+              << " CorrCompare " << CorrCompare << " DiagCoarseEig " << DiagCoarseEig << std::endl;
   }
 
   Coordinate latt = GridDefaultLatt();
@@ -461,9 +467,76 @@ int main (int argc, char ** argv)
   };
 
   //////////////////////////////////////////////////////////////////////
+  // QHMC-COARSE-EIG (DiagCoarseEig > 0): the eigenvalues of the coarse operator
+  // A_c = P^dag A P with the smallest real part, by Krylov-Schur (EvalReSmall) at
+  // Nrhs 1 on A_c alone, with no preconditioner.  For each eigenvector u, normalized:
+  //   lam_re, lam_im  <u|A_c|u>
+  //   resid           ||A_c u - <u|A_c|u> u||
+  //   cc              ||P_2 P_2^dag u||^2, the part of u the coarse-coarse space holds
+  //   pr              participation ratio over the coarse sites, (sum_x n_x)^2/(V sum_x n_x^2)
+  //                   with n_x = |u_x|^2 and V the number of coarse sites: 1 if u is
+  //                   spread evenly, 1/V if it sits on one site
+  //   rnorm           ||A P u||/||P u|| at the fine level.  Always >= |lambda|, since
+  //                   P^dag A P u = lambda u; much larger means A P u lies mostly outside
+  //                   range(P), so lambda is small only because of the projection
+  // The Krylov-Schur run uses Nk = 3 DiagCoarseEig, Nm = 6 DiagCoarseEig, at most 40
+  // restarts and tolerance 1e-6 relative to the largest eigenvalue; ritz_est is its Ritz
+  // estimate per eigenvalue.  The caller's Nrhs is restored by the next solver's SetNrhs.
+  //////////////////////////////////////////////////////////////////////
+  auto CoarseEig = [&](int traj,int step)
+  {
+    typedef Coarsening_t::CoarseVector       CVec;
+    typedef Coarsening_t::CoarseCoarseVector CCVec;
+    RealD t_ce = -usecond();
+    const int nev = DiagCoarseEig, nk = 3*DiagCoarseEig, nm = 6*DiagCoarseEig, restarts = 40;
+    const RealD tol = 1.0e-6;
+    Coarsening.SetNrhs(1);
+    GridBase *cg = Coarsening.CMrhs;
+    NonHermitianLinearOperator<Coarsening_t::CoarseOperator,CVec> LinOpC(Coarsening.CoarseOpPV);
+    KrylovSchur<CVec> KS(LinOpC,cg,tol,EvalReSmall);
+    CVec v0(cg);
+    GridParallelRNG eRNG(cg); eRNG.SeedFixedIntegers(std::vector<int>({31,32,33,34}));
+    gaussian(eRNG,v0);
+    KS(v0,restarts,nm,nk,nev);
+    std::vector<CVec> U = KS.getEvecs();
+    std::vector<RealD> ritz = KS.getRitzEstimates();
+    const int n = std::min(nev,(int)U.size());
+    ritz.resize(n);
+    std::vector<RealD> lre(n), lim(n), res(n), ccf(n), pr(n), rn(n);
+    CVec u(cg), Au(cg), pu(cg);
+    std::vector<CCVec> cc(1,Coarsening.Grids.CoarseCoarse5d);
+    std::vector<LatticeFermionD> Pu(1,FGrid), APu(1,FGrid);
+    const RealD V = cg->gSites();
+    for(int k=0;k<n;k++){
+      u = U[k];
+      u = u*(1.0/std::sqrt(norm2(u)));
+      LinOpC.Op(u,Au);
+      ComplexD lam = innerProduct(u,Au);
+      lre[k] = real(lam); lim[k] = imag(lam);
+      Au = Au - lam*u;
+      res[k] = std::sqrt(norm2(Au));
+      Coarsening.MrhsProjectorL2.blockProject(u,cc);         // P_2^dag u
+      Coarsening.MrhsProjectorL2.blockPromote(pu,cc);        // P_2 P_2^dag u
+      ccf[k] = norm2(pu);
+      auto nx = localNorm2(u);
+      RealD s1 = real(TensorRemove(sum(nx)));
+      RealD s2 = real(TensorRemove(sum(nx*nx)));
+      pr[k] = s1*s1/(V*s2);
+      Coarsening.MrhsProjectorL1.blockPromote(Pu,u);         // P u
+      PVdagM.Op(Pu[0],APu[0]);
+      rn[k] = std::sqrt(norm2(APu[0])/norm2(Pu[0]));
+    }
+    t_ce = (t_ce+usecond())/1.0e6;
+    std::cout << GridLogMessage << "QHMC-COARSE-EIG traj " << traj << " step " << step << " nev " << n
+              << " seconds " << t_ce << " ritz_est " << BasisList(ritz)
+              << " lam_re " << BasisList(lre) << " lam_im " << BasisList(lim) << " resid " << BasisList(res)
+              << " cc " << BasisList(ccf) << " pr " << BasisList(pr) << " rnorm " << BasisList(rn) << std::endl;
+  };
+
+  //////////////////////////////////////////////////////////////////////
   // Basis diagnostics (DiagEvery > 0), one QHMC-DIAG line and QHMC-DIAG-LIST
   // lines per call, on the raw basis and the coarsening built from it:
-  //   nul, rq       ||A v||/||v|| (residual norm) and |<v|A v>|/|v|^2 (nulliness, the
+  //   rnorm, rq     ||A v||/||v|| (residual norm) and |<v|A v>|/|v|^2 (nulliness, the
   //                 Rayleigh quotient) of the basis vectors; on QHMC-DIAG-LIST also
   //                 rq_re, rq_im, the complex <v|A v>/|v|^2
   //   ritz          the Rayleigh quotients of span(V) (eigenvalues of (V^dag V)^{-1}
@@ -481,7 +554,7 @@ int main (int argc, char ** argv)
   //                 test vectors t made from fresh noise as the setup makes its
   //                 basis, with that many rounds, against the current coarsening:
   //                 defect ||(1 - P P^dag) t||^2/||t||^2, adefect (the same
-  //                 with A applied), glob ||Q t||^2/||t||^2, nul ||A t||/||t||,
+  //                 with A applied), glob ||Q t||^2/||t||^2, rnorm ||A t||/||t||,
   //                 and the per-block defect as quantiles over the blocks
   //   QHMC-DIAG-PREV  the same vectors against the coarsening of the last update,
   //                 measured before the update (Mode refresh, perturbative): the
@@ -508,10 +581,10 @@ int main (int argc, char ** argv)
   //                 noise vectors: ||e_k||/||e_{k-1}|| and ||A e_k||/||A e_{k-1}|| per sweep
   // With TwinUpdate 1 (DiagReference 2), F the refresh, v a basis vector before the
   // update and eta its kick:
-  //   QHMC-TWIN-KICK  nul of v, of eta and of v + eps eta, and cos(v, v + eps eta)
-  //   QHMC-TWIN       after each pass: cos(F(v + eps eta), F(v)) and the nul and GCR
+  //   QHMC-TWIN-KICK  rnorm of v, of eta and of v + eps eta, and cos(v, v + eps eta)
+  //   QHMC-TWIN       after each pass: cos(F(v + eps eta), F(v)) and the rnorm and GCR
   //                 steps of both; with the baseline, also cos(F(v + eps eta), F(eta)),
-  //                 cos(F(v), F(eta)), and the nul and steps of F(eta)
+  //                 cos(F(v), F(eta)), and the rnorm and steps of F(eta)
   //   QHMC-DIAG-TWIN-GRAM, -TWIN-ANGLES, -TWIN-GLOB (DiagBlockGram 1): the block and
   //                 global Gram of the twin basis F(V), the collapse without the kick;
   //                 principal angles between its block spans and the run's; and
@@ -631,15 +704,15 @@ int main (int argc, char ** argv)
   {
     for(int d=0;d<P.DiagTestRounds.size();d++){
       RealD t_meas = -usecond();
-      std::vector<RealD> defect, adefect, glob, nul, p50, p90, bmax;
+      std::vector<RealD> defect, adefect, glob, rnorm, p50, p90, bmax;
       std::vector<std::vector<RealD> > blocks;
       BasisDefect<LatticeFermionD,Coarsening_t::CoarseVector>(Coarsening.MrhsProjectorL1,PVdagM,Q,FGrid,CGrids.Coarse5d,BlockGrid,
                                                                DiagT,d*P.DiagTest,P.DiagTest,DiagChunk,
-                                                               defect,adefect,glob,nul,blocks);
+                                                               defect,adefect,glob,rnorm,blocks);
       std::vector<LatticeFermionD> tf(P.DiagTest,FGrid);
-      std::vector<RealD> tnul, rq;                                // rq = |<t|A t>|/||t||^2
+      std::vector<RealD> trnorm, rq;                                // rq = |<t|A t>|/||t||^2
       for(int i=0;i<P.DiagTest;i++) BasisFieldCopy(DiagT[d*P.DiagTest+i],tf[i]);
-      BasisNulliness(tf,PVdagM,tnul,rq);
+      BasisNulliness(tf,PVdagM,trnorm,rq);
       std::string worst;
       for(auto &b : blocks){
         std::vector<RealD> q = BasisQuantiles(b,{0.5,0.9,1.0});
@@ -651,12 +724,12 @@ int main (int argc, char ** argv)
       line << "QHMC-DIAG-" << tag << " traj " << traj << " step " << step << " rounds " << P.DiagTestRounds[d]
            << BasisStat("defect",defect) << BasisStat("adefect",adefect);
       if ( Q ) line << BasisStat("glob",glob);
-      line << BasisStat("nul",nul) << BasisStat("blk_p50",p50) << BasisStat("blk_p90",p90) << BasisStat("blk_max",bmax)
+      line << BasisStat("rnorm",rnorm) << BasisStat("blk_p50",p50) << BasisStat("blk_p90",p90) << BasisStat("blk_max",bmax)
            << " seconds " << t_meas;
       list << "QHMC-DIAG-" << tag << "-LIST traj " << traj << " step " << step << " rounds " << P.DiagTestRounds[d]
            << " defect " << BasisList(defect) << " adefect " << BasisList(adefect);
       if ( Q ) list << " glob " << BasisList(glob);
-      list << " nul " << BasisList(nul) << " rq " << BasisList(rq) << " blk_p50 " << BasisList(p50) << " blk_p90 " << BasisList(p90)
+      list << " rnorm " << BasisList(rnorm) << " rq " << BasisList(rq) << " blk_p50 " << BasisList(p50) << " blk_p90 " << BasisList(p90)
            << " blk_max " << BasisList(bmax) << " blk_worst " << worst;
       std::cout << GridLogMessage << line.str() << std::endl;
       std::cout << GridLogMessage << list.str() << std::endl;
@@ -677,9 +750,9 @@ int main (int argc, char ** argv)
     std::vector<LatticeFermionD> &V = Coarsening.rawNull;
     SpanProjector<LatticeFermionD> Q(V);
     GRID_ASSERT( Q.Ok() );
-    std::vector<RealD> nul, rq;
+    std::vector<RealD> rnorm, rq;
     Eigen::MatrixXcd MV;
-    BasisNulliness(V,PVdagM,nul,rq,&MV);
+    BasisNulliness(V,PVdagM,rnorm,rq,&MV);
     Eigen::MatrixXcd GV = BasisCrossGram(V,V);
     std::vector<RealD> rq_re(V.size()), rq_im(V.size());
     for (size_t b = 0; b < V.size(); b++) {
@@ -694,9 +767,9 @@ int main (int argc, char ** argv)
     for (auto &z : gsrq) { gsrq_abs.push_back(std::abs(z)); gsrq_re.push_back(z.real()); gsrq_im.push_back(z.imag()); }
     std::ostringstream line, lists;
     line.precision(6);
-    line << "QHMC-DIAG traj " << traj << " step " << step << BasisStat("nul",nul) << BasisStat("rq",rq)
+    line << "QHMC-DIAG traj " << traj << " step " << step << BasisStat("rnorm",rnorm) << BasisStat("rq",rq)
          << BasisStat("ritz",ritz_abs) << BasisStat("gsrq",gsrq_abs);
-    lists << "QHMC-DIAG-LIST traj " << traj << " step " << step << " nul " << BasisList(nul) << " rq " << BasisList(rq)
+    lists << "QHMC-DIAG-LIST traj " << traj << " step " << step << " rnorm " << BasisList(rnorm) << " rq " << BasisList(rq)
           << " rq_re " << BasisList(rq_re) << " rq_im " << BasisList(rq_im)
           << " ritz_re " << BasisList(ritz_re) << " ritz_im " << BasisList(ritz_im)
           << " gsrq_re " << BasisList(gsrq_re) << " gsrq_im " << BasisList(gsrq_im);
@@ -836,6 +909,7 @@ int main (int argc, char ** argv)
     Coarsening.BuildDenseBottom();
     t_dense = (t_dense+usecond())/1.0e6;
     Coarsening.CertifyCoarsening(PVdagM);
+    if ( DiagCoarseEig ) CoarseEig(0,0);
     std::cout << GridLogMessage << "QHMC-SETUP coarsen_seconds " << t_coarsen
               << " dense_seconds " << t_dense << std::endl;
     Diagnose(0,0);
@@ -1273,10 +1347,10 @@ int main (int argc, char ** argv)
           LatticeFermionD eta(FGrid), Av(FGrid);
           typedef std::vector<std::vector<RealD> > Table;
           Table cos_ref(np+1,std::vector<RealD>(NBASIS)), cos_twin(np,std::vector<RealD>(NBASIS));
-          Table nul_run(np,std::vector<RealD>(NBASIS)), nul_twin(np,std::vector<RealD>(NBASIS));
+          Table rnorm_run(np,std::vector<RealD>(NBASIS)), rnorm_twin(np,std::vector<RealD>(NBASIS));
           Table steps_run(np,std::vector<RealD>(NBASIS)), steps_twin(np,std::vector<RealD>(NBASIS));
-          Table cos_base(np), cos_tb(np), nul_base(np), steps_base(np);
-          std::vector<RealD> nul_v(NBASIS), nul_eta(NBASIS), nul_kick(NBASIS);
+          Table cos_base(np), cos_tb(np), rnorm_base(np), steps_base(np);
+          std::vector<RealD> rnorm_v(NBASIS), rnorm_eta(NBASIS), rnorm_kick(NBASIS);
           steps.assign(NBASIS,0);
           RealD t_twin = 0.0;
           auto RQ = [&](const LatticeFermionD &x) -> RealD { return abs(innerProduct(x,Av)) / norm2(x); };   // after BasisVectorNulliness(x,..,Av)
@@ -1290,9 +1364,9 @@ int main (int argc, char ** argv)
             t_twin += usecond();
             KickVector(v,eta,RNGkick,P.RefreshKick,site);
             t_twin -= usecond();
-            nul_v[b]    = BasisVectorNulliness(tw[0],PVdagM,Av); rq_v[b]    = RQ(tw[0]);
-            nul_eta[b]  = BasisVectorNulliness(eta,PVdagM,Av);   rq_eta[b]  = RQ(eta);
-            nul_kick[b] = BasisVectorNulliness(v,PVdagM,Av);     rq_kick[b] = RQ(v);
+            rnorm_v[b]    = BasisVectorNulliness(tw[0],PVdagM,Av); rq_v[b]    = RQ(tw[0]);
+            rnorm_eta[b]  = BasisVectorNulliness(eta,PVdagM,Av);   rq_eta[b]  = RQ(eta);
+            rnorm_kick[b] = BasisVectorNulliness(v,PVdagM,Av);     rq_kick[b] = RQ(v);
             cos_ref[0][b] = BasisCosine(tw[0],v);
             if ( isb ) bl[0] = eta;
             run[0] = v;
@@ -1304,13 +1378,13 @@ int main (int argc, char ** argv)
               BasisFieldCopy(DiagRef[b],Av);
               cos_ref[p+1][b] = BasisCosine(Av,run[0]);
               cos_twin[p][b]  = BasisCosine(run[0],tw[0]);
-              nul_run[p][b]   = BasisVectorNulliness(run[0],PVdagM,Av); rq_run[p][b]  = RQ(run[0]);
-              nul_twin[p][b]  = BasisVectorNulliness(tw[0],PVdagM,Av);  rq_twin[p][b] = RQ(tw[0]);
+              rnorm_run[p][b]   = BasisVectorNulliness(run[0],PVdagM,Av); rq_run[p][b]  = RQ(run[0]);
+              rnorm_twin[p][b]  = BasisVectorNulliness(tw[0],PVdagM,Av);  rq_twin[p][b] = RQ(tw[0]);
               if ( isb ) {
                 steps_base[p].push_back(RefineBasisGCR(bl,PVdagM,1,P.RefreshTol,P.RefreshMaxOuter)[0]);
                 cos_base[p].push_back(BasisCosine(run[0],bl[0]));
                 cos_tb[p].push_back(BasisCosine(tw[0],bl[0]));
-                nul_base[p].push_back(BasisVectorNulliness(bl[0],PVdagM,Av));
+                rnorm_base[p].push_back(BasisVectorNulliness(bl[0],PVdagM,Av));
                 rq_base[p].push_back(RQ(bl[0]));
               }
               t_twin += usecond();
@@ -1324,11 +1398,11 @@ int main (int argc, char ** argv)
           }
           t_twin -= usecond();
           std::cout << GridLogMessage << "QHMC-TWIN-KICK traj " << traj << " step " << step << " kick " << P.RefreshKick
-                    << BasisStat("nul_v",nul_v) << BasisStat("nul_eta",nul_eta) << BasisStat("nul_kick",nul_kick)
+                    << BasisStat("rnorm_v",rnorm_v) << BasisStat("rnorm_eta",rnorm_eta) << BasisStat("rnorm_kick",rnorm_kick)
                     << BasisStat("cos",cos_ref[0]) << std::endl;
           std::cout << GridLogMessage << "QHMC-TWIN-KICK-LIST traj " << traj << " step " << step
-                    << " nul_v " << BasisList(nul_v) << " nul_eta " << BasisList(nul_eta)
-                    << " nul_kick " << BasisList(nul_kick) << " rq_v " << BasisList(rq_v) << " rq_eta " << BasisList(rq_eta)
+                    << " rnorm_v " << BasisList(rnorm_v) << " rnorm_eta " << BasisList(rnorm_eta)
+                    << " rnorm_kick " << BasisList(rnorm_kick) << " rq_v " << BasisList(rq_v) << " rq_eta " << BasisList(rq_eta)
                     << " rq_kick " << BasisList(rq_kick) << " cos " << BasisList(cos_ref[0]) << std::endl;
           for(int k=0;k<=np;k++)                                       // as Overlap: cos(v_old, the run's vector)
             std::cout << GridLogMessage << "QHMC-OVERLAP traj " << traj << " step " << step
@@ -1338,16 +1412,16 @@ int main (int argc, char ** argv)
           for(int p=0;p<np;p++){
             std::ostringstream line, list;
             line << "QHMC-TWIN traj " << traj << " step " << step << " pass " << p+1
-                 << BasisStat("cos_twin",cos_twin[p]) << BasisStat("nul_run",nul_run[p]) << BasisStat("nul_twin",nul_twin[p])
+                 << BasisStat("cos_twin",cos_twin[p]) << BasisStat("rnorm_run",rnorm_run[p]) << BasisStat("rnorm_twin",rnorm_twin[p])
                  << BasisStat("steps_run",steps_run[p]) << BasisStat("steps_twin",steps_twin[p]) << " baseline " << bidx.size();
             list << "QHMC-TWIN-LIST traj " << traj << " step " << step << " pass " << p+1
-                 << " cos_twin " << BasisList(cos_twin[p]) << " nul_run " << BasisList(nul_run[p])
-                 << " nul_twin " << BasisList(nul_twin[p]) << " rq_run " << BasisList(rq_run[p]) << " rq_twin " << BasisList(rq_twin[p]);
+                 << " cos_twin " << BasisList(cos_twin[p]) << " rnorm_run " << BasisList(rnorm_run[p])
+                 << " rnorm_twin " << BasisList(rnorm_twin[p]) << " rq_run " << BasisList(rq_run[p]) << " rq_twin " << BasisList(rq_twin[p]);
             if ( base ) {
-              line << BasisStat("cos_base",cos_base[p]) << BasisStat("cos_tb",cos_tb[p]) << BasisStat("nul_base",nul_base[p])
+              line << BasisStat("cos_base",cos_base[p]) << BasisStat("cos_tb",cos_tb[p]) << BasisStat("rnorm_base",rnorm_base[p])
                    << BasisStat("steps_base",steps_base[p]);
               list << " base_idx " << BasisList(bidxr) << " cos_base " << BasisList(cos_base[p])
-                   << " cos_tb " << BasisList(cos_tb[p]) << " nul_base " << BasisList(nul_base[p]) << " rq_base " << BasisList(rq_base[p]);
+                   << " cos_tb " << BasisList(cos_tb[p]) << " rnorm_base " << BasisList(rnorm_base[p]) << " rq_base " << BasisList(rq_base[p]);
             }
             std::cout << GridLogMessage << line.str() << std::endl;
             std::cout << GridLogMessage << list.str() << std::endl;
@@ -1383,6 +1457,7 @@ int main (int argc, char ** argv)
     if ( rebuilds ) Rebuild();
     t_rebuild = (t_rebuild+usecond())/1.0e6;
     if ( rebuilds ) Coarsening.CertifyCoarsening(PVdagM);
+    if ( rebuilds && DiagCoarseEig && DiagStep(step) ) CoarseEig(traj,step);
     RealD mem_rebuild = FreeDeviceMB();
     RealD null_resid = InvarianceResidual(Coarsening.rawNull,PVdagM);
     RealD gram_cond  = SpanProjector<LatticeFermionD>(Coarsening.rawNull).GramCondition();
