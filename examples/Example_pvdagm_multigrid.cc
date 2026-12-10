@@ -324,7 +324,10 @@ int main (int argc, char ** argv)
   MobiusFermionF DdwfF(UmuF,*FGridsF.FGridF,*FGridsF.FrbGridF,*FGridsF.UGridF,*FGridsF.UrbGridF,P.Mass,P.M5,P.MobiusB,P.MobiusC);
   MobiusFermionF DpvF (UmuF,*FGridsF.FGridF,*FGridsF.FrbGridF,*FGridsF.UGridF,*FGridsF.UrbGridF,1.0,   P.M5,P.MobiusB,P.MobiusC);
 
-  Coarsening_t  Coarsening(CGrids, FGridsF, P.MultiGrid.Setup);
+  // Held by pointer so --leftbasis can free the whole right-basis hierarchy before it
+  // builds the next one: two 60-vector hierarchies do not fit on a 48^3 GCD (6135568).
+  auto CoarseningPtr = std::make_unique<Coarsening_t>(CGrids, FGridsF, P.MultiGrid.Setup);
+  Coarsening_t &Coarsening = *CoarseningPtr;
 
   GridStopWatch setupTimer; setupTimer.Start();
   Coarsening.GetSubspace(RNG5, PVdagM);
@@ -432,7 +435,7 @@ int main (int argc, char ** argv)
 
   if ( leftbasis ) {
     std::vector<LatticeFermionD> right = std::move(Coarsening.rawNull);
-    Coarsening.DiscardBasis();
+    CoarseningPtr.reset();                 // free the right-basis hierarchy; Coarsening is not used below
     const int h = NBASIS/2;
 
     // Left basis: eta v_k = PV^{-1} G5R5 v_k
@@ -454,16 +457,17 @@ int main (int argc, char ** argv)
     }
     std::cout << GridLogMessage << "PV MAP total " << tsum << " s, per vector " << tsum/NBASIS << " s" << std::endl;
     BasisNulliness(PVdagM, left, "left");
-    { Coarsening_t C(CGrids, FGridsF, P.MultiGrid.Setup); RunBasis(C, left, "left eta V"); }
-    {
-      std::vector<LatticeFermionD> mix(right.begin(), right.begin()+h);
-      mix.insert(mix.end(), left.begin(), left.begin()+h);
-      Coarsening_t C(CGrids, FGridsF, P.MultiGrid.Setup); RunBasis(C, mix, "paired V[:n/2] + eta V[:n/2]");
-    }
+    // Fewest fine vectors alive at once: build the paired set first, then hand each
+    // basis to RunBasis by move (it takes its argument by value), so no basis is copied.
+    std::vector<LatticeFermionD> mix(right.begin(), right.begin()+h);
+    mix.insert(mix.end(), left.begin(), left.begin()+h);
+    right.erase(right.begin()+h, right.end());   // only V[:n/2] is used from here on
+    { Coarsening_t C(CGrids, FGridsF, P.MultiGrid.Setup); RunBasis(C, std::move(left), "left eta V"); }
+    { Coarsening_t C(CGrids, FGridsF, P.MultiGrid.Setup); RunBasis(C, std::move(mix), "paired V[:n/2] + eta V[:n/2]"); }
     {
       typedef PVdagMMultiGridCoarsening<vSpinColourVector,CoarseScalar_t,NBASIS/2> CoarseningHalf_t;
       CoarseningHalf_t C(CGrids, FGridsF, P.MultiGrid.Setup);
-      RunBasis(C, std::vector<LatticeFermionD>(right.begin(), right.begin()+h), "right V[:n/2]");
+      RunBasis(C, std::move(right), "right V[:n/2]");
     }
   }
 
