@@ -35,9 +35,11 @@
       ${outDir}/PVinvM_evecs     = the same for PV^{-1} M.
       (The two _evecs files are written to ${evecDir} instead when --evecDir is given.)
       ${outDir}/PVdagM_krein.txt = with --residuals, one line per eigenvector,
-        `$idx $theta_file $ritz_file $theta_RQ $resid $sigma`, complex numbers as (re,im):
+        `$idx $theta_file $ritz_file $theta_RQ $resid $sigma $normMR`, complex numbers as (re,im):
         theta_RQ = <R, A R> for the unit-normalized R;  resid = |A R - theta_RQ R|;
         sigma = <R, G5R5 M R> / theta_RQ (the Krein signature for Shamir; a diagnostic for Mobius).
+        normMR = |M R|. For Shamir the left eigenvector is L = eta R with eta = G5R5 PV^{-dag}, so
+        the eigenvalue condition number is kappa = |M R| / (|theta_RQ| |sigma|).
 
     Grid physics library, www.github.com/paboyle/Grid
 
@@ -245,10 +247,12 @@ int main (int argc, char ** argv)
           Ddwf.M(R, MR);
           G5R5(GMR, MR);
           std::complex<double> sigma = toStdCmplx(innerProduct(R, GMR)) / theta;
+          RealD normMR = std::sqrt(norm2(MR));
           std::complex<double> thetaFile = thetaKS(k);
           std::cout << GridLogMessage << "evec " << k << ": theta = " << theta << " (KS " << thetaFile
-                    << ", ritz " << ritzKS[k] << "), resid = " << resid << ", sigma = " << sigma << std::endl;
-          if (FGrid->IsBoss()) f << k << " " << thetaFile << " " << ritzKS[k] << " " << theta << " " << resid << " " << sigma << "\n";
+                    << ", ritz " << ritzKS[k] << "), resid = " << resid << ", sigma = " << sigma
+                    << ", |MR| = " << normMR << std::endl;
+          if (FGrid->IsBoss()) f << k << " " << thetaFile << " " << ritzKS[k] << " " << theta << " " << resid << " " << sigma << " " << normMR << "\n";
         }
         if (FGrid->IsBoss()) f.close();
       }
