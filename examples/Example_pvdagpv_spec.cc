@@ -13,6 +13,7 @@
     Usage :
       $ ./Example_pvdagpv_spec <Nm> <Nk> <maxiter> <Nstop> <inFile> <outDir>
             --grid Lx.Ly.Lz.Lt --mpi ... [--Ls 16] [--mass 0.1] [--M5 1.0,1.4,...] [--b 1.5] [--c 0.5]
+            [--cheby-lo 0.06 [--cheby-order 100] [--cheby-hi H]]
 
       Nm      = Maximum size of approximation subspace.
       Nk      = Size of truncation subspace.
@@ -23,6 +24,11 @@
       --M5    = (Optional) comma-separated list of domain-wall heights, run one after another
                 on the same gauge field and source. Without it M5 = 1.8 and the files below go
                 in ${outDir} itself; with it they go in ${outDir}/M5_<M5>/, one per value.
+      --cheby-lo = (Optional) Chebyshev-filtered implicitly restarted Lanczos instead of Krylov-Schur:
+                   T_n maps [lo, hi] to [-1, 1] and amplifies the eigenvalues below lo, so lo must sit
+                   above the Nstop-th eigenvalue.  hi = 1.1 x the power-method lambda_max unless --cheby-hi.
+                   The Lanczos returns Nstop pairs, so the files below then have Nstop rows, not Nk,
+                   and $ritz is |PV^dag PV v - eval v| / |v|.
 
     Output:
       ${outDir}/PVdagPV_evals.txt   = `$k $eval $ritz $rho $resid` per line, where $eval is
@@ -99,6 +105,21 @@ int main (int argc, char ** argv)
     GridCmdOptionFloat(arg,c);
   }
   RealD KStol    = 1e-8;   // Krylov-Schur tolerance
+  RealD ChebyLo  = 0.0;    // > 0: Chebyshev IRL with this lower edge
+  RealD ChebyHi  = 0.0;    // 0: 1.1 x power-method lambda_max
+  int   ChebyOrder = 100;
+  if (GridCmdOptionExists(argv,argv+argc,"--cheby-lo")) {
+    std::string arg = GridCmdOptionPayload(argv,argv+argc,"--cheby-lo");
+    GridCmdOptionFloat(arg,ChebyLo);
+  }
+  if (GridCmdOptionExists(argv,argv+argc,"--cheby-hi")) {
+    std::string arg = GridCmdOptionPayload(argv,argv+argc,"--cheby-hi");
+    GridCmdOptionFloat(arg,ChebyHi);
+  }
+  if (GridCmdOptionExists(argv,argv+argc,"--cheby-order")) {
+    std::string arg = GridCmdOptionPayload(argv,argv+argc,"--cheby-order");
+    GridCmdOptionInt(arg,ChebyOrder);
+  }
 
   std::cout << GridLogMessage << "Reading gauge field from: " << file << std::endl;
   GridCartesian         * UGrid   = SpaceTimeGrid::makeFourDimGrid(GridDefaultLatt(),
@@ -138,45 +159,67 @@ int main (int argc, char ** argv)
     HermOpAdaptor<LatticeFermionD>                      PVdagPV(PVop);
     PVdagMLinearOperator<MobiusFermionD,LatticeFermionD> PVdagM(Ddwf,Dpv);
 
-    std::cout << GridLogMessage << "Krylov-Schur on PV^dag PV: Nm=" << Nm << " Nk=" << Nk
-              << " maxIter=" << maxIter << " Nstop=" << Nstop << std::endl;
-    KrylovSchur KS(PVdagPV, FGrid, KStol, EvalNormSmall);
+    std::vector<RealD> lam, ritz;
+    std::vector<LatticeFermionD> evecs;
     RealD t0 = usecond();
-    KS(src, maxIter, Nm, Nk, Nstop);
+    if ( ChebyLo > 0.0 ) {
+      PowerMethod<LatticeFermionD> PM;
+      RealD hi = (ChebyHi > 0.0) ? ChebyHi : 1.1 * PM(PVop, src);
+      std::cout << GridLogMessage << "Chebyshev IRL on PV^dag PV: lo=" << ChebyLo << " hi=" << hi << " order=" << ChebyOrder
+                << " Nm=" << Nm << " Nk=" << Nk << " maxIter=" << maxIter << " Nstop=" << Nstop << std::endl;
+      Chebyshev<LatticeFermionD>      Cheby(ChebyLo, hi, ChebyOrder);
+      FunctionHermOp<LatticeFermionD> OpCheby(Cheby, PVop);
+      PlainHermOp<LatticeFermionD>    OpPlain(PVop);
+      ImplicitlyRestartedLanczos<LatticeFermionD> IRL(OpCheby, OpPlain, Nstop, Nk, Nm, KStol, maxIter);
+      lam.resize(Nm); evecs.resize(Nm, FGrid);
+      int Nconv = 0;
+      IRL.calc(lam, evecs, src, Nconv);          // Nstop pairs, ascending, lam = Rayleigh quotients of PV^dag PV
+      LatticeFermionD w(FGrid);
+      for (int k = 0; k < (int)evecs.size(); k++) {
+        PVop.HermOp(evecs[k], w);  w = w - lam[k] * evecs[k];
+        ritz.push_back(std::sqrt(norm2(w) / norm2(evecs[k])));
+      }
+    } else {
+      std::cout << GridLogMessage << "Krylov-Schur on PV^dag PV: Nm=" << Nm << " Nk=" << Nk
+                << " maxIter=" << maxIter << " Nstop=" << Nstop << std::endl;
+      KrylovSchur KS(PVdagPV, FGrid, KStol, EvalNormSmall);
+      KS(src, maxIter, Nm, Nk, Nstop);
+      Eigen::VectorXcd ev = KS.getEvals();
+      for (int k = 0; k < ev.size(); k++) lam.push_back(real(ev(k)));
+      ritz  = KS.getRitzEstimates();
+      evecs = KS.getEvecs();
+    }
     RealD t1 = usecond();
-    std::cout << GridLogMessage << "PV^dag PV Krylov-Schur time: " << (t1-t0)/1.0e6 << " s" << std::endl;
-
-    Eigen::VectorXcd evals             = KS.getEvals();
-    std::vector<RealD> ritz            = KS.getRitzEstimates();
-    std::vector<LatticeFermionD> evecs = KS.getEvecs();
+    std::cout << GridLogMessage << "PV^dag PV eigensolver time: " << (t1-t0)/1.0e6 << " s" << std::endl;
+    const int Nout = std::min<int>(Nk, evecs.size());
 
     //////////////////////////////////////////////////////////////////////
     // Per eigenvector: Rayleigh quotient of PV^\dag M, its residual, and the s-profile
     //////////////////////////////////////////////////////////////////////
-    std::vector<ComplexD> rho(Nk);
-    std::vector<RealD>    resid(Nk);
-    std::vector<std::vector<RealD>> prof(Nk);
+    std::vector<ComplexD> rho(Nout);
+    std::vector<RealD>    resid(Nout);
+    std::vector<std::vector<RealD>> prof(Nout);
     LatticeFermionD v(FGrid), Av(FGrid);
-    for (int k = 0; k < Nk; k++) {
+    for (int k = 0; k < Nout; k++) {
       v = evecs[k] * (1.0 / std::sqrt(norm2(evecs[k])));
       PVdagM.Op(v, Av);
       rho[k]   = innerProduct(v, Av);
       Av       = Av - rho[k] * v;
       resid[k] = std::sqrt(norm2(Av));
       sliceNorm(prof[k], v, 0);                          // dimension 0 of a 5D field is s
-      std::cout << GridLogMessage << "k=" << k << " lambda=" << evals(k) << " rho=" << rho[k]
+      std::cout << GridLogMessage << "k=" << k << " lambda=" << lam[k] << " rho=" << rho[k]
                 << " resid=" << resid[k] << " wall weight=" << prof[k][0] + prof[k][Ls-1] << std::endl;
     }
 
     //////////////////////////////////////////////////////////////////////
-    // Projection of PV^\dag M onto the span of the Nk eigenvectors: K_ij = <v_i, PV^\dag M v_j>,
+    // Projection of PV^\dag M onto the span of the Nout eigenvectors: K_ij = <v_i, PV^\dag M v_j>,
     // G_ij = <v_i, v_j>. The eigenvalues of G^{-1} K are the roots of the secular equation for
     // PV^\dag M truncated to these PV^\dag PV modes. One PV^\dag M application per column.
     //////////////////////////////////////////////////////////////////////
-    std::vector<std::vector<ComplexD>> Kmat(Nk, std::vector<ComplexD>(Nk)), Gmat(Nk, std::vector<ComplexD>(Nk));
-    for (int j = 0; j < Nk; j++) {
+    std::vector<std::vector<ComplexD>> Kmat(Nout, std::vector<ComplexD>(Nout)), Gmat(Nout, std::vector<ComplexD>(Nout));
+    for (int j = 0; j < Nout; j++) {
       PVdagM.Op(evecs[j], Av);
-      for (int i = 0; i < Nk; i++) {
+      for (int i = 0; i < Nout; i++) {
         Kmat[i][j] = innerProduct(evecs[i], Av);
         Gmat[i][j] = innerProduct(evecs[i], evecs[j]);
       }
@@ -185,19 +228,19 @@ int main (int argc, char ** argv)
     if (FGrid->IsBoss()) {
       std::ofstream f(dir + "/PVdagPV_evals.txt");
       f << std::setprecision(16);
-      for (int k = 0; k < Nk; k++) {
-        f << k << " " << real(evals(k)) << " " << ritz[k] << " " << rho[k] << " " << resid[k] << "\n";
+      for (int k = 0; k < Nout; k++) {
+        f << k << " " << lam[k] << " " << ritz[k] << " " << rho[k] << " " << resid[k] << "\n";
       }
       f.close();
       std::ofstream p(dir + "/PVdagPV_profile.txt");
       p << std::setprecision(10);
-      for (int k = 0; k < Nk; k++) {
+      for (int k = 0; k < Nout; k++) {
         for (int s = 0; s < Ls; s++) p << prof[k][s] << (s + 1 < Ls ? " " : "\n");
       }
       p.close();
       std::ofstream q(dir + "/PVdagPV_projected.txt");
       q << std::setprecision(16);
-      for (int i = 0; i < Nk; i++) for (int j = 0; j < Nk; j++)
+      for (int i = 0; i < Nout; i++) for (int j = 0; j < Nout; j++)
         q << i << " " << j << " " << real(Kmat[i][j]) << " " << imag(Kmat[i][j]) << " "
           << real(Gmat[i][j]) << " " << imag(Gmat[i][j]) << "\n";
       q.close();
