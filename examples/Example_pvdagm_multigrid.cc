@@ -261,10 +261,18 @@ int main (int argc, char ** argv)
     GRID_ASSERT( !krein && !leftbasis && P.MobiusB == 1.0 && P.MobiusC == 0.0 );
     GRID_ASSERT( P.MultiGrid.Setup.FinePrecision == MGPrecision::fp64 );  // hook is on the fp64 V-cycle only
   }
+  // --paired-only (with --leftbasis): map only V[:n/2] and run only the paired basis
+  //   {V[:n/2], eta V[:n/2]}.  For the n_b scan (run_pvdagm_mg_nbscan_frontier.job): this
+  //   build's first solve is right V[:n], and right V[:n/2] is the NBASIS/2 build's.
+  bool pairedonly = GridCmdOptionExists(argv,argv+argc,"--paired-only");
+  if ( pairedonly ) GRID_ASSERT( leftbasis );
   if ( leftbasis ) {
     GRID_ASSERT( !krein );
     if ( P.MobiusC != 0.0 ) std::cout << GridLogMessage << "WARNING: --leftbasis with MobiusC != 0: eta V only approximately left-null" << std::endl;
-    static_assert( NBASIS % 2 == 0, "--leftbasis splits the basis in half" );
+    GRID_ASSERT( NBASIS % 2 == 0 );            // splits the basis in half; odd scan builds run right only
+#ifdef PVDAGM_NBSCAN
+    GRID_ASSERT( pairedonly );                 // scan builds compile out the half-basis solve
+#endif
   }
 
   Coordinate latt = GridDefaultLatt();
@@ -444,10 +452,11 @@ int main (int argc, char ** argv)
     ConjugateGradient<LatticeFermionD> PVCG(pvtol,10000);
     SchurRedBlackDiagTwoSolve<LatticeFermionD> PVSchur(PVCG);
     PauliVillarsSolverRBprec<LatticeFermionD,SchurRedBlackDiagTwoSolve<LatticeFermionD>> PVinv(PVSchur);
-    std::vector<LatticeFermionD> left(NBASIS,FGrid);
+    const int nmap = pairedonly ? h : NBASIS;  // the paired basis needs only eta V[:n/2]
+    std::vector<LatticeFermionD> left(nmap,FGrid);
     LatticeFermionD gv(FGrid);
     RealD tsum = 0.0;
-    for(int k=0;k<NBASIS;k++){
+    for(int k=0;k<nmap;k++){
       G5R5(gv,right[k]);
       left[k] = Zero();
       GridStopWatch w; w.Start();
@@ -457,20 +466,23 @@ int main (int argc, char ** argv)
       std::cout << GridLogMessage << "PV MAP " << k << " time " << w.useconds()/1.0e6
                 << " s  CG iterations " << PVCG.IterationsToComplete << "  tol " << pvtol << std::endl;
     }
-    std::cout << GridLogMessage << "PV MAP total " << tsum << " s, per vector " << tsum/NBASIS << " s" << std::endl;
+    std::cout << GridLogMessage << "PV MAP total " << tsum << " s, per vector " << tsum/nmap << " s" << std::endl;
     BasisNulliness(PVdagM, left, "left");
     // Fewest fine vectors alive at once: build the paired set first, then hand each
     // basis to RunBasis by move (it takes its argument by value), so no basis is copied.
     std::vector<LatticeFermionD> mix(right.begin(), right.begin()+h);
     mix.insert(mix.end(), left.begin(), left.begin()+h);
     right.erase(right.begin()+h, right.end());   // only V[:n/2] is used from here on
-    { Coarsening_t C(CGrids, FGridsF, P.MultiGrid.Setup); RunBasis(C, std::move(left), "left eta V"); }
+    if ( !pairedonly ) { Coarsening_t C(CGrids, FGridsF, P.MultiGrid.Setup); RunBasis(C, std::move(left), "left eta V"); }
+    else left.clear();                         // free before the paired hierarchy is built
     { Coarsening_t C(CGrids, FGridsF, P.MultiGrid.Setup); RunBasis(C, std::move(mix), "paired V[:n/2] + eta V[:n/2]"); }
-    {
+#ifndef PVDAGM_NBSCAN
+    if ( !pairedonly ) {
       typedef PVdagMMultiGridCoarsening<vSpinColourVector,CoarseScalar_t,NBASIS/2> CoarseningHalf_t;
       CoarseningHalf_t C(CGrids, FGridsF, P.MultiGrid.Setup);
       RunBasis(C, std::move(right), "right V[:n/2]");
     }
+#endif
   }
 
   Grid_finalize();
