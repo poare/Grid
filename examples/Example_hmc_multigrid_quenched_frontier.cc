@@ -285,7 +285,7 @@ int main (int argc, char ** argv)
   //                     the principal angles between the three spans; the run continues from the
   //                     first-order update.  QHMC-CORRECT then also logs kappa = |Q dA w|/|Q dA v| per
   //                     batch, the dropped term relative to the kept one.  0: off
-  //   DiagCoarseEig     RunMultiGrid 1: >0 finds that many eigenvalues of the coarse operator
+  //   DiagCoarseEig     RunMultiGrid 1, DiagEvery > 0: >0 finds that many eigenvalues of the coarse operator
   //                     A_c = P^dag A P with the smallest real part, by Krylov-Schur at Nrhs 1,
   //                     after the setup and after each rebuild on a DiagEvery step
   //                     (QHMC-COARSE-EIG); 0: off
@@ -349,7 +349,7 @@ int main (int argc, char ** argv)
     GRID_ASSERT( CorrOrthonormalize>=0 && CorrOrthonormalize<=1 && (!CorrOrthonormalize || (P.Mode=="perturbative" && P.CorrPrecon=="mg")) );
     GRID_ASSERT( CorrCompare>=0 && CorrCompare<=1 && (!CorrCompare || (P.Mode=="perturbative" && P.CorrPrecon=="mg" && P.CorrOperator=="old"
                                                                        && CorrProjectEnds==0 && !CorrBlockProject && !CorrOrthonormalize)) );
-    GRID_ASSERT( DiagCoarseEig>=0 && (!DiagCoarseEig || P.RunMultiGrid) );
+    GRID_ASSERT( DiagCoarseEig>=0 && (!DiagCoarseEig || (P.RunMultiGrid && P.DiagEvery)) );
     std::cout << GridLogMessage << "QuenchedHMCDriver parameters ("
               << (pfile.length() ? pfile : std::string("defaults")) << "):" << std::endl;
     std::cout << P << std::endl;
@@ -467,73 +467,6 @@ int main (int argc, char ** argv)
   };
 
   //////////////////////////////////////////////////////////////////////
-  // QHMC-COARSE-EIG (DiagCoarseEig > 0): the eigenvalues of the coarse operator
-  // A_c = P^dag A P with the smallest real part, by Krylov-Schur (EvalReSmall) at
-  // Nrhs 1 on A_c alone, with no preconditioner.  For each eigenvector u, normalized:
-  //   lam_re, lam_im  <u|A_c|u>
-  //   resid           ||A_c u - <u|A_c|u> u||
-  //   cc              ||P_2 P_2^dag u||^2, the part of u the coarse-coarse space holds
-  //   pr              participation ratio over the coarse sites, (sum_x n_x)^2/(V sum_x n_x^2)
-  //                   with n_x = |u_x|^2 and V the number of coarse sites: 1 if u is
-  //                   spread evenly, 1/V if it sits on one site
-  //   rnorm           ||A P u||/||P u|| at the fine level.  Always >= |lambda|, since
-  //                   P^dag A P u = lambda u; much larger means A P u lies mostly outside
-  //                   range(P), so lambda is small only because of the projection
-  // The Krylov-Schur run uses Nk = 3 DiagCoarseEig, Nm = 6 DiagCoarseEig, at most 40
-  // restarts and tolerance 1e-6 relative to the largest eigenvalue; ritz_est is its Ritz
-  // estimate per eigenvalue.  The caller's Nrhs is restored by the next solver's SetNrhs.
-  //////////////////////////////////////////////////////////////////////
-  auto CoarseEig = [&](int traj,int step)
-  {
-    typedef Coarsening_t::CoarseVector       CVec;
-    typedef Coarsening_t::CoarseCoarseVector CCVec;
-    RealD t_ce = -usecond();
-    const int nev = DiagCoarseEig, nk = 3*DiagCoarseEig, nm = 6*DiagCoarseEig, restarts = 40;
-    const RealD tol = 1.0e-6;
-    Coarsening.SetNrhs(1);
-    GridBase *cg = Coarsening.CMrhs;
-    NonHermitianLinearOperator<Coarsening_t::CoarseOperator,CVec> LinOpC(Coarsening.CoarseOpPV);
-    KrylovSchur<CVec> KS(LinOpC,cg,tol,EvalReSmall);
-    CVec v0(cg);
-    GridParallelRNG eRNG(cg); eRNG.SeedFixedIntegers(std::vector<int>({31,32,33,34}));
-    gaussian(eRNG,v0);
-    KS(v0,restarts,nm,nk,nev);
-    std::vector<CVec> U = KS.getEvecs();
-    std::vector<RealD> ritz = KS.getRitzEstimates();
-    const int n = std::min(nev,(int)U.size());
-    ritz.resize(n);
-    std::vector<RealD> lre(n), lim(n), res(n), ccf(n), pr(n), rn(n);
-    CVec u(cg), Au(cg), pu(cg);
-    std::vector<CCVec> cc(1,Coarsening.Grids.CoarseCoarse5d);
-    std::vector<LatticeFermionD> Pu(1,FGrid), APu(1,FGrid);
-    const RealD V = cg->gSites();
-    for(int k=0;k<n;k++){
-      u = U[k];
-      u = u*(1.0/std::sqrt(norm2(u)));
-      LinOpC.Op(u,Au);
-      ComplexD lam = innerProduct(u,Au);
-      lre[k] = real(lam); lim[k] = imag(lam);
-      Au = Au - lam*u;
-      res[k] = std::sqrt(norm2(Au));
-      Coarsening.MrhsProjectorL2.blockProject(u,cc);         // P_2^dag u
-      Coarsening.MrhsProjectorL2.blockPromote(pu,cc);        // P_2 P_2^dag u
-      ccf[k] = norm2(pu);
-      auto nx = localNorm2(u);
-      RealD s1 = real(TensorRemove(sum(nx)));
-      RealD s2 = real(TensorRemove(sum(nx*nx)));
-      pr[k] = s1*s1/(V*s2);
-      Coarsening.MrhsProjectorL1.blockPromote(Pu,u);         // P u
-      PVdagM.Op(Pu[0],APu[0]);
-      rn[k] = std::sqrt(norm2(APu[0])/norm2(Pu[0]));
-    }
-    t_ce = (t_ce+usecond())/1.0e6;
-    std::cout << GridLogMessage << "QHMC-COARSE-EIG traj " << traj << " step " << step << " nev " << n
-              << " seconds " << t_ce << " ritz_est " << BasisList(ritz)
-              << " lam_re " << BasisList(lre) << " lam_im " << BasisList(lim) << " resid " << BasisList(res)
-              << " cc " << BasisList(ccf) << " pr " << BasisList(pr) << " rnorm " << BasisList(rn) << std::endl;
-  };
-
-  //////////////////////////////////////////////////////////////////////
   // Basis diagnostics (DiagEvery > 0), one QHMC-DIAG line and QHMC-DIAG-LIST
   // lines per call, on the raw basis and the coarsening built from it:
   //   rnorm, rq     ||A v||/||v|| (residual norm) and |<v|A v>|/|v|^2 (nulliness, the
@@ -611,6 +544,121 @@ int main (int argc, char ** argv)
   const int DiagChunk = 10;
   GridCartesian *BlockGrid = P.DiagEvery ? BasisBlockGrid(FGrid,CGrids.Coarse5d) : nullptr;
   auto DiagStep = [&](int step) -> bool { return P.DiagEvery && step%P.DiagEvery==0; };
+
+  //////////////////////////////////////////////////////////////////////
+  // QHMC-COARSE-EIG (DiagCoarseEig > 0): the eigenvalues of the coarse operator
+  // A_c = P^dag A P with the smallest real part, by Krylov-Schur (EvalReSmall) at
+  // Nrhs 1 on A_c alone, with no preconditioner.  For each eigenvector u, normalized:
+  //   lam_re, lam_im  <u|A_c|u>
+  //   resid           ||A_c u - <u|A_c|u> u||
+  //   cc              ||P_2 P_2^dag u||^2, the part of u the coarse-coarse space holds
+  //   pr              participation ratio over the coarse sites, (sum_x n_x)^2/(V sum_x n_x^2)
+  //                   with n_x = |u_x|^2 and V the number of coarse sites: 1 if u is
+  //                   spread evenly, 1/V if it sits on one site
+  //   rnorm           ||A P u||/||P u|| at the fine level.  Always >= |lambda|, since
+  //                   P^dag A P u = lambda u; much larger means A P u lies mostly outside
+  //                   range(P), so lambda is small only because of the projection
+  // QHMC-COARSE-EIG-LOC, for the first two eigenvectors: where P u lives.  Its weight
+  // per block, w_b = ||P u||_b^2/||P u||^2, for the ten blocks with the largest w_b,
+  // as block coordinate:w_b:lmin_b:lrank_b, with lmin_b the smallest eigenvalue of that
+  // block's normalized Gram matrix of the raw basis (as on QHMC-DIAG-GRAM) and lrank_b
+  // the fraction of blocks with a smaller one (0: the most nearly dependent block).
+  // Also w_top10, the sum of those ten weights, and w_lmin10 and w_lmin100, the weight
+  // of P u on the 10 and 100 blocks with the smallest lmin.
+  // The Krylov-Schur run uses Nk = 3 DiagCoarseEig, Nm = 6 DiagCoarseEig, at most 40
+  // restarts and tolerance 1e-6 relative to the largest eigenvalue; ritz_est is its Ritz
+  // estimate per eigenvalue.  The caller's Nrhs is restored by the next solver's SetNrhs.
+  //////////////////////////////////////////////////////////////////////
+  auto CoarseEig = [&](int traj,int step)
+  {
+    typedef Coarsening_t::CoarseVector       CVec;
+    typedef Coarsening_t::CoarseCoarseVector CCVec;
+    RealD t_ce = -usecond();
+    const int nev = DiagCoarseEig, nk = 3*DiagCoarseEig, nm = 6*DiagCoarseEig, restarts = 40;
+    const RealD tol = 1.0e-6;
+    Coarsening.SetNrhs(1);
+    GridBase *cg = Coarsening.CMrhs;
+    NonHermitianLinearOperator<Coarsening_t::CoarseOperator,CVec> LinOpC(Coarsening.CoarseOpPV);
+    KrylovSchur<CVec> KS(LinOpC,cg,tol,EvalReSmall);
+    CVec v0(cg);
+    GridParallelRNG eRNG(cg); eRNG.SeedFixedIntegers(std::vector<int>({31,32,33,34}));
+    gaussian(eRNG,v0);
+    KS(v0,restarts,nm,nk,nev);
+    std::vector<CVec> U = KS.getEvecs();
+    std::vector<RealD> ritz = KS.getRitzEstimates();
+    const int n = std::min(nev,(int)U.size());
+    ritz.resize(n);
+    std::vector<RealD> lre(n), lim(n), res(n), ccf(n), pr(n), rn(n);
+    CVec u(cg), Au(cg), pu(cg);
+    std::vector<CCVec> cc(1,Coarsening.Grids.CoarseCoarse5d);
+    std::vector<LatticeFermionD> Pu(1,FGrid), APu(1,FGrid);
+    const RealD V = cg->gSites();
+    // The block Gram of the raw basis, for lmin per block
+    std::vector<RealD> lmin, kappa, deff, pres, gmean, logspec, glspec;
+    std::vector<std::vector<RealD> > grank;
+    BasisBlockGram<LatticeFermionD>(Coarsening.rawNull,FGrid,BlockGrid,lmin,kappa,deff,pres,gmean,
+                                    std::vector<RealD>({1.0e-2}),grank,logspec,glspec);
+    std::vector<int64_t> byl(lmin.size());
+    for(size_t b=0;b<byl.size();b++) byl[b] = b;
+    std::sort(byl.begin(),byl.end(),[&](int64_t a,int64_t b){ return lmin[a] < lmin[b]; });
+    std::vector<RealD> lrank(lmin.size());
+    for(size_t r=0;r<byl.size();r++) lrank[byl[r]] = RealD(r)/byl.size();
+    LatticeComplexD ipb(BlockGrid);
+    std::vector<ComplexD> locb;
+    std::vector<RealD> wloc, w;
+    for(int k=0;k<n;k++){
+      u = U[k];
+      u = u*(1.0/std::sqrt(norm2(u)));
+      LinOpC.Op(u,Au);
+      ComplexD lam = innerProduct(u,Au);
+      lre[k] = real(lam); lim[k] = imag(lam);
+      Au = Au - lam*u;
+      res[k] = std::sqrt(norm2(Au));
+      Coarsening.MrhsProjectorL2.blockProject(u,cc);         // P_2^dag u
+      Coarsening.MrhsProjectorL2.blockPromote(pu,cc);        // P_2 P_2^dag u
+      ccf[k] = norm2(pu);
+      auto nx = localNorm2(u);
+      RealD s1 = real(TensorRemove(sum(nx)));
+      RealD s2 = real(TensorRemove(sum(nx*nx)));
+      pr[k] = s1*s1/(V*s2);
+      Coarsening.MrhsProjectorL1.blockPromote(Pu,u);         // P u
+      PVdagM.Op(Pu[0],APu[0]);
+      rn[k] = std::sqrt(norm2(APu[0])/norm2(Pu[0]));
+      if ( k < 2 ) {
+        blockInnerProductD(ipb,Pu[0],Pu[0]);                  // ||P u||_b^2
+        BasisBlockLocal(ipb,locb);
+        wloc.resize(locb.size());
+        for(size_t b=0;b<locb.size();b++) wloc[b] = real(locb[b]);
+        BasisBlockGather(BlockGrid,wloc,w);
+        RealD tot = 0.0;
+        for(auto x : w) tot += x;
+        for(auto &x : w) x /= tot;
+        std::vector<int64_t> top(w.size());
+        for(size_t b=0;b<top.size();b++) top[b] = b;
+        std::partial_sort(top.begin(),top.begin()+10,top.end(),[&](int64_t a,int64_t b){ return w[a] > w[b]; });
+        RealD w10 = 0.0, wl10 = 0.0, wl100 = 0.0;
+        for(int i=0;i<10;i++)  { w10 += w[top[i]]; wl10 += w[byl[i]]; }
+        for(int i=0;i<100;i++) wl100 += w[byl[i]];
+        std::ostringstream loc;
+        loc.precision(4);
+        loc << "QHMC-COARSE-EIG-LOC traj " << traj << " step " << step << " vec " << k
+            << " w_top10 " << w10 << " w_lmin10 " << wl10 << " w_lmin100 " << wl100 << " top ";
+        Coordinate c(BlockGrid->Nd());
+        for(int i=0;i<10;i++){
+          Lexicographic::CoorFromIndex(c,top[i],BlockGrid->FullDimensions());
+          loc << (i ? "," : "");
+          for(int d=0;d<BlockGrid->Nd();d++) loc << (d ? "." : "") << c[d];
+          loc << ":" << w[top[i]] << ":" << lmin[top[i]] << ":" << lrank[top[i]];
+        }
+        std::cout << GridLogMessage << loc.str() << std::endl;
+      }
+    }
+    t_ce = (t_ce+usecond())/1.0e6;
+    std::cout << GridLogMessage << "QHMC-COARSE-EIG traj " << traj << " step " << step << " nev " << n
+              << " seconds " << t_ce << " ritz_est " << BasisList(ritz)
+              << " lam_re " << BasisList(lre) << " lam_im " << BasisList(lim) << " resid " << BasisList(res)
+              << " cc " << BasisList(ccf) << " pr " << BasisList(pr) << " rnorm " << BasisList(rn) << std::endl;
+  };
   // Principal cosines as mean sin^2, smallest cosine, and counts above 0.99 and 0.9
   auto PrincipalStats = [&](const std::vector<RealD> &cosv) -> std::string
   {
