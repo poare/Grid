@@ -235,8 +235,10 @@ int main (int argc, char ** argv)
 
   // --leftbasis: after the Galerkin solve(s) on the right basis V, Galerkin solves on
   //   the left basis eta V, the paired basis {V[:n/2], eta V[:n/2]}, and V[:n/2] alone,
-  //   all on the SAME sources.  eta v = G5R5 PV^{-dag} v = PV^{-1} G5R5 v (Shamir:
-  //   G5R5 PV G5R5 = PV^dag), one red-black PV solve per vector, tolerance --pv-tol.
+  //   all on the SAME sources.  eta v = PV^{-1} G5R5 v, one red-black PV solve per vector,
+  //   tolerance --pv-tol.  Shamir: G5R5 PV G5R5 = PV^dag, so eta = G5R5 PV^{-dag} and eta V
+  //   is exactly left-null where V is right-null.  Mobius: M is not G5R5-Hermitian, so eta V
+  //   is only approximately left-null; the BASIS left nul_L lines measure how far.
   bool leftbasis = GridCmdOptionExists(argv,argv+argc,"--leftbasis");
   RealD pvtol = 1e-6;
   if ( GridCmdOptionExists(argv,argv+argc,"--pv-tol") ) {
@@ -261,7 +263,7 @@ int main (int argc, char ** argv)
   }
   if ( leftbasis ) {
     GRID_ASSERT( !krein );
-    GRID_ASSERT( P.MobiusB == 1.0 && P.MobiusC == 0.0 );   // eta = PV^{-1} G5R5 needs Shamir
+    if ( P.MobiusC != 0.0 ) std::cout << GridLogMessage << "WARNING: --leftbasis with MobiusC != 0: eta V only approximately left-null" << std::endl;
     static_assert( NBASIS % 2 == 0, "--leftbasis splits the basis in half" );
   }
 
