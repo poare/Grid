@@ -289,9 +289,17 @@ int main (int argc, char ** argv)
   //                     A_c = P^dag A P with the smallest real part, by Krylov-Schur at Nrhs 1,
   //                     after the setup and after each rebuild on a DiagEvery step
   //                     (QHMC-COARSE-EIG); 0: off
+  //   BlockRepairTau    RunMultiGrid 1, a Mode that rebuilds: >0 replaces, after each MD step's solve,
+  //                     the directions of the raw basis on a block whose normalised block-Gram
+  //                     eigenvalue is below this with fresh content (QHMC-REPAIR, below); 0: off
+  //   BlockRepairVectors  fresh vectors, and the most directions replaced per block (default 2)
+  //   BlockRepairSource   0: MG sweeps f <- (1 - M A) f from noise; 1: PV^{-dag} v of the best basis vectors
+  //   BlockRepairRounds   BlockRepairSource 0: the sweeps (default 3)
   int TwinUpdate = 0, TwinBaseline = 0, TwinBaselineEvery = 1, SolveMGEvery = 1, CorrIterations = 0, CorrProjectEnds = 0;
   int CorrBlockProject = 0, KillAfterCaps = 0, CorrFineNstep = 0, CorrOrthonormalize = 0, CorrCompare = 0;
   int DiagCoarseEig = 0;
+  int BlockRepairVectors = 2, BlockRepairSource = 0, BlockRepairRounds = 3;
+  RealD BlockRepairTau = 0.0;
   {
     std::string pfile("");
     if( GridCmdOptionExists(argv,argv+argc,"--hmc-params") )
@@ -315,8 +323,12 @@ int main (int argc, char ** argv)
                                                              {"CorrIterations",&CorrIterations},{"CorrProjectEnds",&CorrProjectEnds},
                                                              {"CorrBlockProject",&CorrBlockProject},{"KillAfterCaps",&KillAfterCaps},
                                                              {"CorrFineNstep",&CorrFineNstep},{"CorrOrthonormalize",&CorrOrthonormalize},
-                                                             {"CorrCompare",&CorrCompare},{"DiagCoarseEig",&DiagCoarseEig}});
+                                                             {"CorrCompare",&CorrCompare},{"DiagCoarseEig",&DiagCoarseEig},
+                                                             {"BlockRepairVectors",&BlockRepairVectors},
+                                                             {"BlockRepairSource",&BlockRepairSource},
+                                                             {"BlockRepairRounds",&BlockRepairRounds}});
         for(auto &o : optional) if ( RD.push(o.first) ) { RD.pop(); read(RD,o.first,*o.second); }
+        if ( RD.push("BlockRepairTau") ) { RD.pop(); read(RD,"BlockRepairTau",BlockRepairTau); }
         RD.pop();
       }
     }
@@ -350,6 +362,9 @@ int main (int argc, char ** argv)
     GRID_ASSERT( CorrCompare>=0 && CorrCompare<=1 && (!CorrCompare || (P.Mode=="perturbative" && P.CorrPrecon=="mg" && P.CorrOperator=="old"
                                                                        && CorrProjectEnds==0 && !CorrBlockProject && !CorrOrthonormalize)) );
     GRID_ASSERT( DiagCoarseEig>=0 && (!DiagCoarseEig || (P.RunMultiGrid && P.DiagEvery)) );
+    GRID_ASSERT( BlockRepairTau>=0.0 && (BlockRepairTau==0.0 || (P.RunMultiGrid && P.MultiGrid.Setup.RetainSubspace
+                 && (P.Mode=="recoarsen" || P.Mode=="refresh" || P.Mode=="perturbative" || P.Mode=="vcycle"))) );
+    GRID_ASSERT( BlockRepairVectors>=1 && BlockRepairRounds>=1 && (BlockRepairSource==0 || BlockRepairSource==1) );
     std::cout << GridLogMessage << "QuenchedHMCDriver parameters ("
               << (pfile.length() ? pfile : std::string("defaults")) << "):" << std::endl;
     std::cout << P << std::endl;
@@ -358,7 +373,9 @@ int main (int argc, char ** argv)
               << " CorrIterations " << CorrIterations << " CorrProjectEnds " << CorrProjectEnds
               << " CorrBlockProject " << CorrBlockProject << " KillAfterCaps " << KillAfterCaps
               << " CorrFineNstep " << CorrFineNstep << " CorrOrthonormalize " << CorrOrthonormalize
-              << " CorrCompare " << CorrCompare << " DiagCoarseEig " << DiagCoarseEig << std::endl;
+              << " CorrCompare " << CorrCompare << " DiagCoarseEig " << DiagCoarseEig
+              << " BlockRepairTau " << BlockRepairTau << " BlockRepairVectors " << BlockRepairVectors
+              << " BlockRepairSource " << BlockRepairSource << " BlockRepairRounds " << BlockRepairRounds << std::endl;
   }
 
   Coordinate latt = GridDefaultLatt();
@@ -542,7 +559,7 @@ int main (int argc, char ** argv)
   std::vector<LatticeFermionF> TwinF;           // TwinUpdate: the twin basis F(V) of the last update
   int TwinVersion      = -1;                    // DiagBasisVersion of the basis TwinF was refreshed next to
   const int DiagChunk = 10;
-  GridCartesian *BlockGrid = P.DiagEvery ? BasisBlockGrid(FGrid,CGrids.Coarse5d) : nullptr;
+  GridCartesian *BlockGrid = (P.DiagEvery || BlockRepairTau>0.0) ? BasisBlockGrid(FGrid,CGrids.Coarse5d) : nullptr;
   auto DiagStep = [&](int step) -> bool { return P.DiagEvery && step%P.DiagEvery==0; };
 
   //////////////////////////////////////////////////////////////////////
@@ -658,6 +675,210 @@ int main (int argc, char ** argv)
               << " seconds " << t_ce << " ritz_est " << BasisList(ritz)
               << " lam_re " << BasisList(lre) << " lam_im " << BasisList(lim) << " resid " << BasisList(res)
               << " cc " << BasisList(ccf) << " pr " << BasisList(pr) << " rnorm " << BasisList(rn) << std::endl;
+  };
+  //////////////////////////////////////////////////////////////////////
+  // QHMC-REPAIR (BlockRepairTau > 0): after each MD step's solve, the nearly
+  // dependent directions of the raw basis on each block are replaced with fresh
+  // content.  On block b, with D_b = diag G_b and the normalised block Gram
+  //   C_b = D_b^{-1/2} G_b D_b^{-1/2} = sum_k lambda_k g_k g_k^dag   (lambda ascending),
+  // a direction with lambda_k < BlockRepairTau is nearly a combination of the
+  // others, and the coarsening's block orthonormalisation scales it up by
+  // 1/sqrt(lambda_k).  The fresh vectors f_q, q < BlockRepairVectors:
+  //   BlockRepairSource 0  Gaussian, then BlockRepairRounds sweeps of the MG on
+  //                        A x = 0, f <- (1 - M A) f renormalised: what survives
+  //                        is the error the current MG reduces least
+  //   BlockRepairSource 1  PV^{-dag} v = PV (PV^dag PV)^{-1} v for the basis vectors
+  //                        with the smallest |<v|A v>|/|v|^2 (CG to 1e-6; no
+  //                        G5R5 identity, so Mobius is fine)
+  // On each block f_q is projected off span{V_b D_b^{-1/2} g_k : lambda_k >= tau}
+  // and off the earlier f_p, normalised on b to fhat_q, and replaces direction q:
+  //   v_j <- v_j + sqrt(D_jj) conj(g_q,j) fhat_q,
+  // so that C_b gains g_q g_q^dag (lambda_q -> about lambda_q + 1) and its other
+  // eigenpairs are unchanged.  At most BlockRepairVectors directions per block; a
+  // pair (b,q) with |P f_q|_b/|f_q|_b < 1e-3 (f_q already in the span) is skipped.
+  // The vectors are then renormalised.  QHMC-REPAIR: blocks (with a direction
+  // below tau), dirs (replaced), beyond (below tau, past BlockRepairVectors),
+  // skipped; ratio_min/med, |P f|_b/|f|_b over the replaced pairs; rho, |f| after
+  // each sweep per vector (source 0); pv_src, pv_iters (source 1); lmin quantiles
+  // (p0,p10,p50) and the ten lowest-lmin blocks before and after; seconds.
+  //////////////////////////////////////////////////////////////////////
+  GridParallelRNG RNGrepair(FGrid); RNGrepair.SeedFixedIntegers({35,36,37,38});   // BlockRepair only
+  auto BlockRepair = [&](int traj,int step)
+  {
+    typedef std::complex<double> cplx;
+    const RealD tau = BlockRepairTau, ratio_floor = 1.0e-3;
+    const int m = BlockRepairVectors;
+    std::vector<LatticeFermionD> &V = Coarsening.rawNull;
+    const int n = V.size();
+    const int nloc = BlockGrid->lSites();
+    const std::vector<RealD> qs({0.0,0.1,0.5});
+    RealD t_all = -usecond(), t_gram = -usecond(), t_fresh = 0.0, t_apply = 0.0;
+    std::vector<RealD> lmin, kappa, deff, pres, gmean, logspec, glspec;
+    std::vector<std::vector<RealD> > grank;
+    std::vector<Eigen::MatrixXcd> Gb;
+    BasisBlockGram<LatticeFermionD>(V,FGrid,BlockGrid,lmin,kappa,deff,pres,gmean,std::vector<RealD>({tau}),
+                                    grank,logspec,glspec,&Gb);
+    const std::vector<RealD> lq0 = BasisQuantiles(lmin,qs);
+    const std::string worst0 = BasisBlockWorst(BlockGrid,lmin,10,false);
+    // The local blocks with a direction below tau: D^{-1/2}, the eigenpairs of C_b, the count below tau
+    std::vector<int> fl, cnt;
+    std::vector<Eigen::VectorXd> sc, ev;
+    std::vector<Eigen::MatrixXcd> gv;
+    RealD nblocks = 0.0, nbeyond = 0.0, ndirs = 0.0, nskip = 0.0;
+    for(int b=0;b<nloc;b++){
+      Eigen::VectorXd s = Gb[b].diagonal().real().cwiseSqrt().cwiseInverse();
+      Eigen::MatrixXcd C = s.cast<cplx>().asDiagonal() * Gb[b] * s.cast<cplx>().asDiagonal();
+      C = 0.5*(C + C.adjoint());
+      Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> es0(C,Eigen::EigenvaluesOnly);
+      if ( es0.eigenvalues()(0) >= tau ) continue;
+      Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> es(C);
+      int c = 0;
+      while ( c<n && es.eigenvalues()(c)<tau ) c++;
+      fl.push_back(b); cnt.push_back(c); sc.push_back(s);
+      ev.push_back(es.eigenvalues()); gv.push_back(es.eigenvectors());
+      nblocks += 1.0; nbeyond += std::max(0,c-m);
+    }
+    Gb.clear(); Gb.shrink_to_fit();
+    BlockGrid->GlobalSum(nblocks);
+    BlockGrid->GlobalSum(nbeyond);
+    t_gram += usecond();
+    std::vector<RealD> ratios, pvsrc, pviters;
+    std::vector<std::vector<RealD> > rho(m);
+    std::vector<RealD> lq1 = lq0;
+    std::string worst1 = worst0;
+    if ( nblocks > 0.0 ) {
+      // The fresh vectors
+      t_fresh = -usecond();
+      std::vector<LatticeFermionD> f(m,FGrid);
+      if ( BlockRepairSource==0 ) {
+        std::vector<LatticeFermionD> Af(m,FGrid), Mf(m,FGrid);
+        PVdagMMultiGridSolver<MobiusFermionD,MobiusFermionF,Coarsening_t> RSolver(Ddwf,Dpv,DdwfF,DpvF,Coarsening,P.MultiGrid,m);
+        for(int q=0;q<m;q++){ gaussian(RNGrepair,f[q]); f[q] = f[q]*std::pow(norm2(f[q]),-0.5); }
+        for(int r=0;r<BlockRepairRounds;r++){
+          for(int q=0;q<m;q++) PVdagM.Op(f[q],Af[q]);
+          RSolver.ThreeLevelPrecon(Af,Mf);
+          for(int q=0;q<m;q++){
+            f[q] = f[q] - Mf[q];
+            RealD nf = norm2(f[q]);
+            rho[q].push_back(std::sqrt(nf));
+            f[q] = f[q]*std::pow(nf,-0.5);
+          }
+        }
+      } else {
+        LatticeFermionD Av(FGrid), z(FGrid);
+        std::vector<std::pair<RealD,int> > rq(n);
+        for(int j=0;j<n;j++){
+          PVdagM.Op(V[j],Av);
+          rq[j] = std::make_pair((RealD)(abs(innerProduct(V[j],Av))/norm2(V[j])),j);
+        }
+        std::partial_sort(rq.begin(),rq.begin()+m,rq.end());
+        MdagMLinearOperator<MobiusFermionD,LatticeFermionD> PVdagPV(Dpv);
+        ConjugateGradient<LatticeFermionD> CGpv(1.0e-6,100000,false);
+        for(int q=0;q<m;q++){
+          z = Zero();
+          CGpv(PVdagPV,V[rq[q].second],z);
+          Dpv.M(z,f[q]);
+          f[q] = f[q]*std::pow(norm2(f[q]),-0.5);
+          pvsrc.push_back(rq[q].second);
+          pviters.push_back(CGpv.IterationsToComplete);
+        }
+      }
+      t_fresh += usecond();
+      // Project, then replace
+      t_apply = -usecond();
+      const int nf = fl.size();
+      LatticeComplexD ip(BlockGrid), coef(BlockGrid);
+      std::vector<ComplexD> loc;
+      std::vector<TComplexD> cs(nloc);
+      auto Upload = [&](const std::vector<cplx> &x) {           // x on the flagged blocks, zero elsewhere
+        for(int b=0;b<nloc;b++) cs[b] = Zero();
+        for(int i=0;i<nf;i++) cs[fl[i]]()()() = ComplexD(x[i].real(),x[i].imag());
+        vectorizeFromLexOrdArray(cs,coef);
+      };
+      auto BlockIP = [&](const LatticeFermionD &a, const LatticeFermionD &c, std::vector<cplx> &x) {  // <a|c>_b
+        blockInnerProductD(ip,a,c);
+        BasisBlockLocal(ip,loc);
+        x.resize(nf);
+        for(int i=0;i<nf;i++) x[i] = loc[fl[i]];
+      };
+      std::vector<std::vector<char> > use(m,std::vector<char>(nf,0));
+      std::vector<std::vector<RealD> > fnorm(m,std::vector<RealD>(nf,0.0));   // |P f_q|_b
+      std::vector<std::vector<RealD> > rloc(m,std::vector<RealD>(nloc,0.0));  // |P f_q|_b/|f_q|_b
+      std::vector<cplx> x, y(nf), n0, n1;
+      for(int q=0;q<m;q++){
+        BlockIP(f[q],f[q],n0);
+        // Off span{V_b D^{-1/2} g_k : lambda_k >= tau}: f -= V_b y, y = D^{-1/2} sum_k g_k g_k^dag D^{-1/2} V_b^dag f / lambda_k
+        std::vector<Eigen::VectorXcd> h(nf,Eigen::VectorXcd(n)), yv(nf);
+        for(int j=0;j<n;j++){
+          BlockIP(V[j],f[q],x);
+          for(int i=0;i<nf;i++) h[i](j) = x[i];
+        }
+        for(int i=0;i<nf;i++){
+          Eigen::VectorXcd u = sc[i].cast<cplx>().cwiseProduct(h[i]);
+          Eigen::VectorXcd c = Eigen::VectorXcd::Zero(n);
+          for(int k=cnt[i];k<n;k++) c += gv[i].col(k) * (gv[i].col(k).dot(u) / ev[i](k));
+          yv[i] = sc[i].cast<cplx>().cwiseProduct(c);
+        }
+        for(int j=0;j<n;j++){
+          for(int i=0;i<nf;i++) y[i] = -yv[i](j);
+          Upload(y);
+          blockZAXPY(f[q],coef,V[j],f[q]);
+        }
+        // Off the earlier fresh vectors, where they are used
+        for(int p=0;p<q;p++){
+          BlockIP(f[p],f[q],x);
+          for(int i=0;i<nf;i++) y[i] = use[p][i] ? -x[i]/(fnorm[p][i]*fnorm[p][i]) : cplx(0.0);
+          Upload(y);
+          blockZAXPY(f[q],coef,f[p],f[q]);
+        }
+        BlockIP(f[q],f[q],n1);
+        for(int i=0;i<nf;i++){
+          if ( q>=cnt[i] ) continue;
+          RealD r = std::sqrt(n1[i].real()/n0[i].real());
+          if ( r<ratio_floor ) { nskip += 1.0; continue; }
+          use[q][i] = 1; fnorm[q][i] = std::sqrt(n1[i].real()); rloc[q][fl[i]] = r; ndirs += 1.0;
+        }
+      }
+      // v_j += sqrt(D_jj) conj(g_q,j) fhat_q on each block where q is used
+      for(int j=0;j<n;j++){
+        for(int q=0;q<m;q++){
+          for(int i=0;i<nf;i++) y[i] = use[q][i] ? std::conj(gv[i](j,q))/(sc[i](j)*fnorm[q][i]) : cplx(0.0);
+          Upload(y);
+          blockZAXPY(V[j],coef,f[q],V[j]);
+        }
+        V[j] = V[j]*std::pow(norm2(V[j]),-0.5);
+      }
+      DiagBasisVersion++;
+      BlockGrid->GlobalSum(ndirs);
+      BlockGrid->GlobalSum(nskip);
+      for(int q=0;q<m;q++){
+        std::vector<RealD> all;
+        BasisBlockGather(BlockGrid,rloc[q],all);
+        for(auto r : all) if ( r>0.0 ) ratios.push_back(r);
+      }
+      t_apply += usecond();
+      // After
+      t_gram -= usecond();
+      BasisBlockGram<LatticeFermionD>(V,FGrid,BlockGrid,lmin,kappa,deff,pres,gmean,std::vector<RealD>({tau}),
+                                      grank,logspec,glspec);
+      lq1 = BasisQuantiles(lmin,qs);
+      worst1 = BasisBlockWorst(BlockGrid,lmin,10,false);
+      t_gram += usecond();
+    }
+    std::vector<RealD> rq = ratios.size() ? BasisQuantiles(ratios,std::vector<RealD>({0.0,0.5})) : std::vector<RealD>({0.0,0.0});
+    std::ostringstream rs;
+    for(int q=0;q<m;q++) rs << (q ? ";" : "") << BasisList(rho[q]);
+    t_all = (t_all+usecond())/1.0e6;
+    std::cout << GridLogMessage << "QHMC-REPAIR traj " << traj << " step " << step << " tau " << tau
+              << " source " << (BlockRepairSource ? "pv" : "mg") << " blocks " << nblocks << " dirs " << ndirs
+              << " beyond " << nbeyond << " skipped " << nskip << " ratio_min " << rq[0] << " ratio_med " << rq[1]
+              << " rho " << (BlockRepairSource ? std::string("-") : rs.str())
+              << " pv_src " << (pvsrc.size() ? BasisList(pvsrc) : std::string("-"))
+              << " pv_iters " << (pviters.size() ? BasisList(pviters) : std::string("-"))
+              << " lmin_before " << BasisList(lq0) << " lmin_after " << BasisList(lq1)
+              << " worst_before " << worst0 << " worst_after " << worst1
+              << " seconds " << t_all << " gram " << t_gram/1.0e6 << " fresh " << t_fresh/1.0e6
+              << " apply " << t_apply/1.0e6 << std::endl;
   };
   // Principal cosines as mean sin^2, smallest cosine, and counts above 0.99 and 0.9
   auto PrincipalStats = [&](const std::vector<RealD> &cosv) -> std::string
@@ -1585,6 +1806,7 @@ int main (int argc, char ** argv)
       std::cout << GridLogMessage << "QHMC-VCYCLE-UPDATE traj " << traj << " step " << step
                 << " seconds " << t_update << VcycleParts(VSolver.ThreeLevelPrecon) << std::endl;
     }
+    if ( BlockRepairTau>0.0 ) BlockRepair(traj,step);
     RealD mem_solve = FreeDeviceMB();
     std::cout << GridLogMessage << "QHMC-SOLVE traj " << traj << " step " << step << " t_MD " << t_MD
               << " import_seconds " << t_import << " rebuild_seconds " << t_rebuild
