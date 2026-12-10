@@ -74,6 +74,9 @@ Author: Patrick Oare
 //                    CorrRecoarsen 1 (CorrOperator new only): the coarse
 //                    operators are rebuilt on the current basis at U before
 //                    the V-cycle is built, so it is consistent with A(U).
+//                    CorrCompare 1 (optional): also the all-orders update from
+//                    the same basis, and the angles between the spans
+//                    (QHMC-COMPARE); see the optional parameters below.
 //   Mode vcycle      one V-cycle per basis vector at every MD step, v -> M v / |M v|,
 //                    M the three-level V-cycle (an approximate A^{-1}): one step
 //                    of inverse iteration with the set-up MG, as Luscher's
@@ -274,8 +277,16 @@ int main (int argc, char ** argv)
   //                     matrix; one basisRotate).  ran(P) does not depend on the basis chosen
   //                     for span(V), so the rebuild gives the same coarse space; only the later
   //                     updates see the change.  QHMC-ORTHO logs the Gram condition before it; 0: off
+  //   CorrCompare       Mode perturbative, CorrPrecon mg, CorrOperator old, CorrProjectEnds 0: 1 also runs,
+  //                     from the same basis, the same update with A(U) on the left (CorrOperator new,
+  //                     CorrRecoarsen 1).  That one solves Q A(U) Q w = Q dA v, the projection of the
+  //                     exact equation A(U)(v - w) = A(U_last) v, so it differs from the first-order
+  //                     update only by the term dA w the first-order update drops.  QHMC-COMPARE logs
+  //                     the principal angles between the three spans; the run continues from the
+  //                     first-order update.  QHMC-CORRECT then also logs kappa = |Q dA w|/|Q dA v| per
+  //                     batch, the dropped term relative to the kept one.  0: off
   int TwinUpdate = 0, TwinBaseline = 0, TwinBaselineEvery = 1, SolveMGEvery = 1, CorrIterations = 0, CorrProjectEnds = 0;
-  int CorrBlockProject = 0, KillAfterCaps = 0, CorrFineNstep = 0, CorrOrthonormalize = 0;
+  int CorrBlockProject = 0, KillAfterCaps = 0, CorrFineNstep = 0, CorrOrthonormalize = 0, CorrCompare = 0;
   {
     std::string pfile("");
     if( GridCmdOptionExists(argv,argv+argc,"--hmc-params") )
@@ -298,7 +309,8 @@ int main (int argc, char ** argv)
                                                              {"TwinBaselineEvery",&TwinBaselineEvery},{"SolveMGEvery",&SolveMGEvery},
                                                              {"CorrIterations",&CorrIterations},{"CorrProjectEnds",&CorrProjectEnds},
                                                              {"CorrBlockProject",&CorrBlockProject},{"KillAfterCaps",&KillAfterCaps},
-                                                             {"CorrFineNstep",&CorrFineNstep},{"CorrOrthonormalize",&CorrOrthonormalize}});
+                                                             {"CorrFineNstep",&CorrFineNstep},{"CorrOrthonormalize",&CorrOrthonormalize},
+                                                             {"CorrCompare",&CorrCompare}});
         for(auto &o : optional) if ( RD.push(o.first) ) { RD.pop(); read(RD,o.first,*o.second); }
         RD.pop();
       }
@@ -330,6 +342,8 @@ int main (int argc, char ** argv)
     GRID_ASSERT( KillAfterCaps>=0 );
     GRID_ASSERT( CorrFineNstep>=0 && (!CorrFineNstep || (P.Mode=="perturbative" && P.CorrPrecon=="mg")) );
     GRID_ASSERT( CorrOrthonormalize>=0 && CorrOrthonormalize<=1 && (!CorrOrthonormalize || (P.Mode=="perturbative" && P.CorrPrecon=="mg")) );
+    GRID_ASSERT( CorrCompare>=0 && CorrCompare<=1 && (!CorrCompare || (P.Mode=="perturbative" && P.CorrPrecon=="mg" && P.CorrOperator=="old"
+                                                                       && CorrProjectEnds==0 && !CorrBlockProject && !CorrOrthonormalize)) );
     std::cout << GridLogMessage << "QuenchedHMCDriver parameters ("
               << (pfile.length() ? pfile : std::string("defaults")) << "):" << std::endl;
     std::cout << P << std::endl;
@@ -337,7 +351,8 @@ int main (int argc, char ** argv)
               << " TwinBaselineEvery " << TwinBaselineEvery << " SolveMGEvery " << SolveMGEvery
               << " CorrIterations " << CorrIterations << " CorrProjectEnds " << CorrProjectEnds
               << " CorrBlockProject " << CorrBlockProject << " KillAfterCaps " << KillAfterCaps
-              << " CorrFineNstep " << CorrFineNstep << " CorrOrthonormalize " << CorrOrthonormalize << std::endl;
+              << " CorrFineNstep " << CorrFineNstep << " CorrOrthonormalize " << CorrOrthonormalize
+              << " CorrCompare " << CorrCompare << std::endl;
   }
 
   Coordinate latt = GridDefaultLatt();
@@ -881,6 +896,7 @@ int main (int argc, char ** argv)
   // outer steps per batch.  t_corr_resid: the time of the residuals it logs,
   // kept out of update_seconds.
   RealD t_corr_resid = 0.0;
+  std::string corr_tag = "";   // appended to the update's log tags: -EX for CorrCompare's all-orders update
   auto VcycleParts = [](auto &M) -> std::string {   // the V-cycle's parts, in s, summed over its calls
     std::stringstream s;
     s << " vc_calls " << M.Calls << " vc_fine " << M.TimeFine/1.0e6 << " vc_project " << M.TimeProject/1.0e6
@@ -903,7 +919,7 @@ int main (int argc, char ** argv)
       RealD t_rc = -usecond();
       Rebuild();
       t_rc = (t_rc+usecond())/1.0e6;
-      std::cout << GridLogMessage << "QHMC-CORR-RECOARSEN traj " << traj << " step " << step << " seconds " << t_rc << std::endl;
+      std::cout << GridLogMessage << "QHMC-CORR-RECOARSEN" << corr_tag << " traj " << traj << " step " << step << " seconds " << t_rc << std::endl;
     }
     std::unique_ptr<PVdagMMultiGridSolver<MobiusFermionD,MobiusFermionF,Coarsening_t>> Solver;
     if ( P.CorrPrecon=="mg" ) {
@@ -1043,6 +1059,21 @@ int main (int argc, char ** argv)
                                                                          w,P.CorrNrhs,loc,glob);
         for(int r=0;r<P.CorrNrhs;r++) outside[b0+r] = loc[r];
       }
+      // CorrCompare: kappa = |Q dA w| / |Q dA v| over the batch, the size of the term dA w the
+      // first-order update drops, relative to the term it keeps.  Not counted
+      RealD kappa = -1.0;
+      if ( CorrCompare ) {
+        LatticeFermionD dAw(FGrid);
+        RealD kn = 0.0, kd = 0.0;
+        for(int r=0;r<P.CorrNrhs;r++){
+          PVdagM.Op(w[r],dAw);
+          PVdagMLast.Op(w[r],Aold);
+          dAw = dAw - Aold;
+          Q.Complement(dAw,dAw);    kn += norm2(dAw);
+          Q.Complement(rhs[r],dAw); kd += norm2(dAw);
+        }
+        kappa = std::sqrt(kn/kd);
+      }
       t_corr_resid += usecond();
       // CorrBlockProject: keep only the part of w outside ran(P), the fraction just logged as
       // outside; rhs is no longer needed and is the scratch
@@ -1062,12 +1093,12 @@ int main (int argc, char ** argv)
         for(int r=0;r<P.CorrNrhs;r++) GramColumn(b0+r);
         t_gram += usecond();
       }
-      std::cout << GridLogMessage << "QHMC-CORRECT traj " << traj << " step " << step << " first " << b0
+      std::cout << GridLogMessage << "QHMC-CORRECT" << corr_tag << " traj " << traj << " step " << step << " first " << b0
                 << " steps " << batch_steps << " seconds " << t_batch << " wratio " << wratio
                 << " resid " << std::sqrt(rbatch/bbatch) << " rhs_norm2 " << bbatch
                 << " solve_resid " << (CorrProjectEnds ? rsolve : std::sqrt(rbatch/bbatch))
                 << " wfull " << (CorrProjectEnds ? wfull : wratio)
-                << " solve_resid_perp " << rperp
+                << " solve_resid_perp " << rperp << " kappa " << kappa
                 << " free_solver_MB " << mem_solver << " free_batch_MB " << FreeDeviceMB() << std::endl;
     }
     // CorrOrthonormalize: V -> V L^{-dag}, V^dag V = L L^dag, which is modified Gram-Schmidt in index
@@ -1088,7 +1119,7 @@ int main (int argc, char ** argv)
       std::cout << GridLogMessage << "QHMC-ORTHO traj " << traj << " step " << step << " gram_cond " << gmax/gmin
                 << " gram_min " << gmin << " gram_max " << gmax << " seconds " << t_ortho/1.0e6 << std::endl;
     }
-    std::cout << GridLogMessage << "QHMC-UPDATE-RESID traj " << traj << " step " << step << " iterations " << steps
+    std::cout << GridLogMessage << "QHMC-UPDATE-RESID" << corr_tag << " traj " << traj << " step " << step << " iterations " << steps
               << " resid " << std::sqrt(rsum/bsum) << " max " << *std::max_element(resid.begin(),resid.end())
               << " list " << BasisList(resid) << BasisStat("outside",outside)
               << " outside_list " << BasisList(outside) << std::endl;
@@ -1098,11 +1129,87 @@ int main (int argc, char ** argv)
     // of which vcycle, operator (A) and the Q after each are timed (CorrProjectEnds: q_precon
     // is the one Q on w); other: the rest of the GCR
     if ( P.CorrPrecon=="mg" )
-      std::cout << GridLogMessage << "QHMC-UPDATE-TIME traj " << traj << " step " << step << " iterations " << steps
+      std::cout << GridLogMessage << "QHMC-UPDATE-TIME" << corr_tag << " traj " << traj << " step " << step << " iterations " << steps
                 << " rhs " << t_rhs/1.0e6 << " init_gram " << t_gram/1.0e6 << " init_y " << t_y/1.0e6 << " gcr " << t_gcr << " vcycle " << t_M/1.0e6 << " operator " << t_A/1.0e6
                 << " q_precon " << t_QM/1.0e6 << " q_operator " << t_QA/1.0e6
                 << " other " << t_gcr-(t_M+t_A+t_QM+t_QA)/1.0e6 << " q_block " << t_qb/1.0e6
                 << VcycleParts(Solver->ThreeLevelPrecon) << std::endl;
+    return steps;
+  };
+  // CorrCompare: the first-order update against its all-orders version.  From the basis V0,
+  // the configured update gives V1 and the same update with A(U) on the left gives Vex.  The
+  // principal angles theta_i between two spans: cos theta_i are the singular values of
+  // Lx^{-1} Cxy Ly^{-dag}, with Cxy = X^dag Y and X^dag X = Lx Lx^dag (Cholesky), that is of
+  // Qx^dag Qy for orthonormal bases Qx = X Lx^{-dag}, Qy = Y Ly^{-dag}.  QHMC-COMPARE logs
+  //   tan_1, tan_ex  rms over i of tan theta_i between span(V0) and span(V1), span(Vex):
+  //                  how far each update moves the span
+  //   sin_gap        rms of sin theta_i between span(V1) and span(Vex)
+  //   eta            sin_gap / (rms of sin theta_i between span(V0) and span(Vex)): the
+  //                  fraction of the all-orders motion that the first-order update gets wrong
+  // V0 is kept in double and V1 in single precision, 1.5 NBASIS fine fields on top of the
+  // basis.  The run continues from V1, rounded to single precision.  t_compare: the extra
+  // time, kept out of update_seconds.
+  RealD t_compare = 0.0;
+  auto CompareUpdates = [&](int traj,int step) -> RealD
+  {
+    std::vector<LatticeFermionD> &V = Coarsening.rawNull;
+    RealD t_all = -usecond();
+    auto Column = [&](Eigen::MatrixXcd &C,std::vector<LatticeFermionD> &X,const LatticeFermionD &y,int j) {
+      std::vector<const LatticeFermionD *> Xp;
+      for(auto &x : X) Xp.push_back(&x);
+      std::vector<ComplexD> ip;
+      innerProductMulti(ip,Xp,y);   // ip[i] = <X_i, y>
+      for(int i=0;i<NBASIS;i++) C(i,j) = ip[i];
+    };
+    auto Overlap = [&](std::vector<LatticeFermionD> &X,std::vector<LatticeFermionD> &Y) {   // C(i,j) = <X_i, Y_j>
+      Eigen::MatrixXcd C(NBASIS,NBASIS);
+      for(int j=0;j<NBASIS;j++) Column(C,X,Y[j],j);
+      return C;
+    };
+    auto Cosines = [&](const Eigen::MatrixXcd &Gx,const Eigen::MatrixXcd &Gy,const Eigen::MatrixXcd &Cxy) {
+      Eigen::LLT<Eigen::MatrixXcd> Lx(Gx), Ly(Gy);
+      GRID_ASSERT( Lx.info()==Eigen::Success && Ly.info()==Eigen::Success );
+      Eigen::MatrixXcd M = Lx.matrixL().solve(Cxy);                    // Lx^{-1} Cxy
+      M = Ly.matrixL().solve(M.adjoint()).adjoint();                   // (Ly^{-1} M^dag)^dag = M Ly^{-dag}
+      Eigen::JacobiSVD<Eigen::MatrixXcd> svd(M);
+      std::vector<RealD> c(NBASIS);
+      for(int i=0;i<NBASIS;i++) c[i] = std::min(svd.singularValues()(i),1.0);
+      return c;
+    };
+    auto Sines = [](std::vector<RealD> c) { for(auto &x : c) x = std::sqrt(1.0-x*x);   return c; };
+    auto Tans  = [](std::vector<RealD> c) { for(auto &x : c) x = std::sqrt(1.0-x*x)/x; return c; };
+    auto Rms   = [](const std::vector<RealD> &x) { RealD s = 0.0; for(auto y : x) s += y*y; return std::sqrt(s/x.size()); };
+
+    std::vector<LatticeFermionD> V0 = V;
+    Eigen::MatrixXcd G00 = Overlap(V0,V0);
+    RealD t_first = -usecond();
+    RealD steps = PerturbativeBasisUpdate(traj,step);                 // the configured update: V = V1
+    t_first += usecond();
+    RealD resid_first = t_corr_resid;
+    Eigen::MatrixXcd G11 = Overlap(V,V), C01 = Overlap(V0,V);
+    std::vector<LatticeFermionF> V1(NBASIS,LatticeFermionF(FGridsF.FGridF));
+    for(int b=0;b<NBASIS;b++) precisionChange(V1[b],V[b]);
+    V = V0;
+    const std::string op = P.CorrOperator;
+    const int rc = P.CorrRecoarsen;
+    P.CorrOperator = "new"; P.CorrRecoarsen = 1; corr_tag = "-EX";
+    PerturbativeBasisUpdate(traj,step);                               // all orders: V = Vex
+    P.CorrOperator = op; P.CorrRecoarsen = rc; corr_tag = "";
+    Eigen::MatrixXcd Gee = Overlap(V,V), C0e = Overlap(V0,V), Ce1(NBASIS,NBASIS);
+    V0.clear();
+    LatticeFermionD tmp(FGrid);
+    for(int j=0;j<NBASIS;j++){ precisionChange(tmp,V1[j]); Column(Ce1,V,tmp,j); }   // Ce1(i,j) = <Vex_i, V1_j>
+    for(int b=0;b<NBASIS;b++) precisionChange(V[b],V1[b]);                         // continue from V1
+    std::vector<RealD> c01 = Cosines(G00,G11,C01), c0e = Cosines(G00,Gee,C0e), ce1 = Cosines(Gee,G11,Ce1);
+    std::vector<RealD> tan1 = Tans(c01), tanex = Tans(c0e), gap = Sines(ce1);
+    t_all += usecond();
+    t_compare = t_all - t_first;
+    t_corr_resid = resid_first;
+    std::cout << GridLogMessage << "QHMC-COMPARE traj " << traj << " step " << step
+              << " tan_1 " << Rms(tan1) << " tan_ex " << Rms(tanex) << " sin_gap " << Rms(gap)
+              << " eta " << Rms(gap)/Rms(Sines(c0e)) << " seconds " << t_compare/1.0e6
+              << " tan_1_list " << BasisList(tan1) << " tan_ex_list " << BasisList(tanex)
+              << " sin_gap_list " << BasisList(gap) << std::endl;
     return steps;
   };
   int consecutive_caps = 0;   // KillAfterCaps: force solves in a row that hit the outer cap
@@ -1262,8 +1369,9 @@ int main (int argc, char ** argv)
         for(auto s : steps) update_steps += (RealD)s/steps.size();
         t_update -= t_overlap;
       } else {
-        update_steps = PerturbativeBasisUpdate(traj,step);
-        t_update -= t_corr_resid;
+        t_compare = 0.0;
+        update_steps = CorrCompare ? CompareUpdates(traj,step) : PerturbativeBasisUpdate(traj,step);
+        t_update -= t_corr_resid + t_compare;
       }
       t_update = (t_update+usecond())/1.0e6;
       mv_update = counter.Get("update") - m0;
