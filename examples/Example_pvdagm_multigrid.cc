@@ -215,6 +215,23 @@ public:
   void HermOp(const Field &in, Field &out) { Field tmp(in.Grid()); Op(in,tmp); AdjOp(tmp,out); }
 };
 
+// A^dag presented as Op, so CreateSubspaceGCR (which inverts Op on noise) generates
+// near-null vectors of A^dag: the left basis W, generated directly rather than mapped.
+template<class Field>
+class AdjointLinearOperator : public LinearOperatorBase<Field> {
+  LinearOperatorBase<Field> &_A;
+public:
+  AdjointLinearOperator(LinearOperatorBase<Field> &A) : _A(A) {};
+  void OpDiag (const Field &in, Field &out) { GRID_ASSERT(0); }
+  void OpDir  (const Field &in, Field &out,int dir,int disp) { GRID_ASSERT(0); }
+  void OpDirAll  (const Field &in, std::vector<Field> &out) { GRID_ASSERT(0); };
+  void Op     (const Field &in, Field &out) { _A.AdjOp(in,out); }
+  void AdjOp  (const Field &in, Field &out) { _A.Op(in,out); }
+  void HermOpAndNorm(const Field &in, Field &out,RealD &n1,RealD &n2)
+  { HermOp(in,out); ComplexD d=innerProduct(in,out); n1=real(d); n2=norm2(out); }
+  void HermOp(const Field &in, Field &out) { Field tmp(in.Grid()); Op(in,tmp); AdjOp(tmp,out); }
+};
+
 int main (int argc, char ** argv)
 {
   Grid_init(&argc,&argv);
@@ -266,6 +283,14 @@ int main (int argc, char ** argv)
   bool leftbasis = GridCmdOptionExists(argv,argv+argc,"--leftbasis");
   bool mobiusmap = GridCmdOptionExists(argv,argv+argc,"--mobius-map");
   if ( mobiusmap ) GRID_ASSERT( leftbasis );
+  //   --left-subspace <file>: instead of a map, the left basis W is NBASIS near-null
+  //   vectors of A^dag from CreateSubspaceGCR (AdjointLinearOperator above), generated
+  //   once and saved to <file>, loaded on later runs.  Solves on W, {V[:n/2], W[:n/2]},
+  //   V[:n/2] as for the mapped basis.
+  std::string leftsub;
+  if ( GridCmdOptionExists(argv,argv+argc,"--left-subspace") )
+    leftsub = GridCmdOptionPayload(argv,argv+argc,"--left-subspace");
+  if ( leftsub.length() ) GRID_ASSERT( leftbasis && !mobiusmap );
   RealD pvtol = 1e-6;
   if ( GridCmdOptionExists(argv,argv+argc,"--pv-tol") ) {
     std::string arg = GridCmdOptionPayload(argv,argv+argc,"--pv-tol");
@@ -474,45 +499,60 @@ int main (int argc, char ** argv)
     CoarseningPtr.reset();                 // free the right-basis hierarchy; Coarsening is not used below
     const int h = NBASIS/2;
 
-    // Left basis: eta v_k = PV^{-1} G5R5 v_k
-    ConjugateGradient<LatticeFermionD> PVCG(pvtol,10000);
-    SchurRedBlackDiagTwoSolve<LatticeFermionD> PVSchur(PVCG);
-    PauliVillarsSolverRBprec<LatticeFermionD,SchurRedBlackDiagTwoSolve<LatticeFermionD>> PVinv(PVSchur);
-    const int nmap = pairedonly ? h : NBASIS;  // the paired basis needs only eta V[:n/2]
-    std::vector<LatticeFermionD> left(nmap,FGrid);
-    LatticeFermionD gv(FGrid);
-    RealD tsum = 0.0;
-    DminusLinearOperator<MobiusFermionD,LatticeFermionD> DmOp(Dpv);   // D_- is mass-independent: Dpv's = Ddwf's
-    ConjugateGradient<LatticeFermionD> DmCG(pvtol,10000);
-    LatticeFermionD dv(FGrid), dsrc(FGrid);
-    for(int k=0;k<nmap;k++){
-      if ( mobiusmap ) {                       // dv = D_-^{-1} v = (D_-^dag D_-)^{-1} D_-^dag v
-        GridStopWatch wd; wd.Start();
-        DmOp.AdjOp(right[k],dsrc);  dv = Zero();
-        DmCG(DmOp,dsrc,dv);
-        wd.Stop();
-        std::cout << GridLogMessage << "DMINUS MAP " << k << " time " << wd.useconds()/1.0e6
-                  << " s  CG iterations " << DmCG.IterationsToComplete << std::endl;
-        G5R5(gv,dv);
-      } else G5R5(gv,right[k]);
-      left[k] = Zero();
+    std::vector<LatticeFermionD> left;
+    std::string llab = "left eta V", plab = "paired V[:n/2] + eta V[:n/2]";
+    if ( leftsub.length() ) {
+      // Left basis W: generated on A^dag, or loaded from leftsub if it exists
+      MGSetupParams SL = P.MultiGrid.Setup;  SL.SubspaceFile = leftsub;
+      AdjointLinearOperator<LatticeFermionD> PVdagMAdj(PVdagM);
       GridStopWatch w; w.Start();
-      PVinv(Dpv,gv,left[k]);
+      { Coarsening_t CL(CGrids, FGridsF, SL);  CL.GetSubspace(RNG5, PVdagMAdj);  left = std::move(CL.rawNull); }
       w.Stop();
-      tsum += w.useconds()/1.0e6;
-      std::cout << GridLogMessage << "PV MAP " << k << " time " << w.useconds()/1.0e6
-                << " s  CG iterations " << PVCG.IterationsToComplete << "  tol " << pvtol << std::endl;
+      std::cout << GridLogMessage << "LEFT GEN total " << w.useconds()/1.0e6 << " s, per vector "
+                << w.useconds()/1.0e6/NBASIS << " s (includes load if the file existed)" << std::endl;
+      if ( pairedonly ) left.resize(h, FGrid);
+      llab = "left W";  plab = "paired V[:n/2] + W[:n/2]";
+    } else {
+      // Left basis: eta v_k = PV^{-1} G5R5 v_k
+      ConjugateGradient<LatticeFermionD> PVCG(pvtol,10000);
+      SchurRedBlackDiagTwoSolve<LatticeFermionD> PVSchur(PVCG);
+      PauliVillarsSolverRBprec<LatticeFermionD,SchurRedBlackDiagTwoSolve<LatticeFermionD>> PVinv(PVSchur);
+      const int nmap = pairedonly ? h : NBASIS;  // the paired basis needs only eta V[:n/2]
+      left.resize(nmap, FGrid);
+      LatticeFermionD gv(FGrid);
+      RealD tsum = 0.0;
+      DminusLinearOperator<MobiusFermionD,LatticeFermionD> DmOp(Dpv);   // D_- is mass-independent: Dpv's = Ddwf's
+      ConjugateGradient<LatticeFermionD> DmCG(pvtol,10000);
+      LatticeFermionD dv(FGrid), dsrc(FGrid);
+      for(int k=0;k<nmap;k++){
+        if ( mobiusmap ) {                       // dv = D_-^{-1} v = (D_-^dag D_-)^{-1} D_-^dag v
+          GridStopWatch wd; wd.Start();
+          DmOp.AdjOp(right[k],dsrc);  dv = Zero();
+          DmCG(DmOp,dsrc,dv);
+          wd.Stop();
+          std::cout << GridLogMessage << "DMINUS MAP " << k << " time " << wd.useconds()/1.0e6
+                    << " s  CG iterations " << DmCG.IterationsToComplete << std::endl;
+          G5R5(gv,dv);
+        } else G5R5(gv,right[k]);
+        left[k] = Zero();
+        GridStopWatch w; w.Start();
+        PVinv(Dpv,gv,left[k]);
+        w.Stop();
+        tsum += w.useconds()/1.0e6;
+        std::cout << GridLogMessage << "PV MAP " << k << " time " << w.useconds()/1.0e6
+                  << " s  CG iterations " << PVCG.IterationsToComplete << "  tol " << pvtol << std::endl;
+      }
+      std::cout << GridLogMessage << "PV MAP total " << tsum << " s, per vector " << tsum/nmap << " s" << std::endl;
     }
-    std::cout << GridLogMessage << "PV MAP total " << tsum << " s, per vector " << tsum/nmap << " s" << std::endl;
     BasisNulliness(PVdagM, left, "left");
     // Fewest fine vectors alive at once: build the paired set first, then hand each
     // basis to RunBasis by move (it takes its argument by value), so no basis is copied.
     std::vector<LatticeFermionD> mix(right.begin(), right.begin()+h);
     mix.insert(mix.end(), left.begin(), left.begin()+h);
     right.erase(right.begin()+h, right.end());   // only V[:n/2] is used from here on
-    if ( !pairedonly ) { Coarsening_t C(CGrids, FGridsF, P.MultiGrid.Setup); RunBasis(C, std::move(left), "left eta V"); }
+    if ( !pairedonly ) { Coarsening_t C(CGrids, FGridsF, P.MultiGrid.Setup); RunBasis(C, std::move(left), llab); }
     else left.clear();                         // free before the paired hierarchy is built
-    { Coarsening_t C(CGrids, FGridsF, P.MultiGrid.Setup); RunBasis(C, std::move(mix), "paired V[:n/2] + eta V[:n/2]"); }
+    { Coarsening_t C(CGrids, FGridsF, P.MultiGrid.Setup); RunBasis(C, std::move(mix), plab); }
 #ifndef PVDAGM_NBSCAN
     if ( !pairedonly ) {
       typedef PVdagMMultiGridCoarsening<vSpinColourVector,CoarseScalar_t,NBASIS/2> CoarseningHalf_t;
