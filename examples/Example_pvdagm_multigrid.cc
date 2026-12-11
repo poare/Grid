@@ -194,6 +194,27 @@ public:
   void HermOp(const Field &in, Field &out) { Op(in,out); }
 };
 
+// D_- = 1 - c D_W of a Cayley operator, as a linear operator for a CGNE solve.  Mobius is
+// D = D_+ - D_- K with D_+ = 1 + b D_W and K the s-hopping (CayleyFermion5D::M), so
+// D = D_- D_S with D_S = D_-^{-1} D_+ - K, and G5R5 D_S G5R5 = D_S^dag.  Hence
+// D^dag = J D J^{-1} with J = G5R5 D_-^{-1} (Hermitian, indefinite; Shamir: J = G5R5).
+// D_- does not depend on the mass, so M and PV share J, and u = PV^{-1} J v gives
+// A^dag u = M^dag J v = J M v: u is left-null wherever v is right-null, for Mobius too.
+template<class Matrix,class Field>
+class DminusLinearOperator : public LinearOperatorBase<Field> {
+  Matrix &_Mat;
+public:
+  DminusLinearOperator(Matrix &Mat) : _Mat(Mat) {};
+  void OpDiag (const Field &in, Field &out) { GRID_ASSERT(0); }
+  void OpDir  (const Field &in, Field &out,int dir,int disp) { GRID_ASSERT(0); }
+  void OpDirAll  (const Field &in, std::vector<Field> &out) { GRID_ASSERT(0); };
+  void Op     (const Field &in, Field &out) { _Mat.Dminus(in,out); }
+  void AdjOp  (const Field &in, Field &out) { _Mat.DminusDag(in,out); }
+  void HermOpAndNorm(const Field &in, Field &out,RealD &n1,RealD &n2)
+  { HermOp(in,out); ComplexD d=innerProduct(in,out); n1=real(d); n2=norm2(out); }
+  void HermOp(const Field &in, Field &out) { Field tmp(in.Grid()); Op(in,tmp); AdjOp(tmp,out); }
+};
+
 int main (int argc, char ** argv)
 {
   Grid_init(&argc,&argv);
@@ -239,7 +260,12 @@ int main (int argc, char ** argv)
   //   tolerance --pv-tol.  Shamir: G5R5 PV G5R5 = PV^dag, so eta = G5R5 PV^{-dag} and eta V
   //   is exactly left-null where V is right-null.  Mobius: M is not G5R5-Hermitian, so eta V
   //   is only approximately left-null; the BASIS left nul_L lines measure how far.
+  //   --mobius-map: eta v = PV^{-1} G5R5 D_-^{-1} v instead (DminusLinearOperator above),
+  //   exact for Mobius.  D_-^{-1} by CG on D_-^dag D_- to --pv-tol; DMINUS lines log its
+  //   iterations, which measure how well conditioned 1 - c D_W is on this config.
   bool leftbasis = GridCmdOptionExists(argv,argv+argc,"--leftbasis");
+  bool mobiusmap = GridCmdOptionExists(argv,argv+argc,"--mobius-map");
+  if ( mobiusmap ) GRID_ASSERT( leftbasis );
   RealD pvtol = 1e-6;
   if ( GridCmdOptionExists(argv,argv+argc,"--pv-tol") ) {
     std::string arg = GridCmdOptionPayload(argv,argv+argc,"--pv-tol");
@@ -268,7 +294,7 @@ int main (int argc, char ** argv)
   if ( pairedonly ) GRID_ASSERT( leftbasis );
   if ( leftbasis ) {
     GRID_ASSERT( !krein );
-    if ( P.MobiusC != 0.0 ) std::cout << GridLogMessage << "WARNING: --leftbasis with MobiusC != 0: eta V only approximately left-null" << std::endl;
+    if ( P.MobiusC != 0.0 && !mobiusmap ) std::cout << GridLogMessage << "WARNING: --leftbasis with MobiusC != 0: eta V only approximately left-null (see --mobius-map)" << std::endl;
     GRID_ASSERT( NBASIS % 2 == 0 );            // splits the basis in half; odd scan builds run right only
 #ifdef PVDAGM_NBSCAN
     GRID_ASSERT( pairedonly );                 // scan builds compile out the half-basis solve
@@ -456,8 +482,19 @@ int main (int argc, char ** argv)
     std::vector<LatticeFermionD> left(nmap,FGrid);
     LatticeFermionD gv(FGrid);
     RealD tsum = 0.0;
+    DminusLinearOperator<MobiusFermionD,LatticeFermionD> DmOp(Dpv);   // D_- is mass-independent: Dpv's = Ddwf's
+    ConjugateGradient<LatticeFermionD> DmCG(pvtol,10000);
+    LatticeFermionD dv(FGrid), dsrc(FGrid);
     for(int k=0;k<nmap;k++){
-      G5R5(gv,right[k]);
+      if ( mobiusmap ) {                       // dv = D_-^{-1} v = (D_-^dag D_-)^{-1} D_-^dag v
+        GridStopWatch wd; wd.Start();
+        DmOp.AdjOp(right[k],dsrc);  dv = Zero();
+        DmCG(DmOp,dsrc,dv);
+        wd.Stop();
+        std::cout << GridLogMessage << "DMINUS MAP " << k << " time " << wd.useconds()/1.0e6
+                  << " s  CG iterations " << DmCG.IterationsToComplete << std::endl;
+        G5R5(gv,dv);
+      } else G5R5(gv,right[k]);
       left[k] = Zero();
       GridStopWatch w; w.Start();
       PVinv(Dpv,gv,left[k]);
