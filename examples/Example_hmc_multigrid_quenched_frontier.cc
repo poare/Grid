@@ -289,6 +289,12 @@ int main (int argc, char ** argv)
   //                     A_c = P^dag A P with the smallest real part, by Krylov-Schur at Nrhs 1,
   //                     after the setup and after each rebuild on a DiagEvery step
   //                     (QHMC-COARSE-EIG); 0: off
+  //   DiagCoarseEigRestarts  DiagCoarseEig: the most Krylov-Schur restarts (default 40)
+  //   DiagCoarseEigTol    DiagCoarseEig: convergence tolerance on the Ritz estimate, relative to the
+  //                     largest eigenvalue (default 1e-6)
+  //   DiagCoarseEigHarmonic  DiagCoarseEig: 1 uses harmonic Ritz values with shift 0 and keeps the
+  //                     smallest |lambda| (EvalNormSmall), which targets eigenvalues near 0 better than
+  //                     the standard Ritz values; 0: standard, smallest real part (default)
   //   BlockRepairTau    RunMultiGrid 1, a Mode that rebuilds: >0 replaces, after each MD step's solve,
   //                     the directions of the raw basis on a block whose normalised block-Gram
   //                     eigenvalue is below this with fresh content (QHMC-REPAIR, below); 0: off
@@ -297,7 +303,8 @@ int main (int argc, char ** argv)
   //   BlockRepairRounds   the sweeps (source 0) or inverse-iteration rounds (source 1) (default 3)
   int TwinUpdate = 0, TwinBaseline = 0, TwinBaselineEvery = 1, SolveMGEvery = 1, CorrIterations = 0, CorrProjectEnds = 0;
   int CorrBlockProject = 0, KillAfterCaps = 0, CorrFineNstep = 0, CorrOrthonormalize = 0, CorrCompare = 0;
-  int DiagCoarseEig = 0;
+  int DiagCoarseEig = 0, DiagCoarseEigRestarts = 40, DiagCoarseEigHarmonic = 0;
+  RealD DiagCoarseEigTol = 1.0e-6;
   int BlockRepairVectors = 2, BlockRepairSource = 0, BlockRepairRounds = 3;
   RealD BlockRepairTau = 0.0;
   {
@@ -324,11 +331,14 @@ int main (int argc, char ** argv)
                                                              {"CorrBlockProject",&CorrBlockProject},{"KillAfterCaps",&KillAfterCaps},
                                                              {"CorrFineNstep",&CorrFineNstep},{"CorrOrthonormalize",&CorrOrthonormalize},
                                                              {"CorrCompare",&CorrCompare},{"DiagCoarseEig",&DiagCoarseEig},
+                                                             {"DiagCoarseEigRestarts",&DiagCoarseEigRestarts},
+                                                             {"DiagCoarseEigHarmonic",&DiagCoarseEigHarmonic},
                                                              {"BlockRepairVectors",&BlockRepairVectors},
                                                              {"BlockRepairSource",&BlockRepairSource},
                                                              {"BlockRepairRounds",&BlockRepairRounds}});
         for(auto &o : optional) if ( RD.push(o.first) ) { RD.pop(); read(RD,o.first,*o.second); }
         if ( RD.push("BlockRepairTau") ) { RD.pop(); read(RD,"BlockRepairTau",BlockRepairTau); }
+        if ( RD.push("DiagCoarseEigTol") ) { RD.pop(); read(RD,"DiagCoarseEigTol",DiagCoarseEigTol); }
         RD.pop();
       }
     }
@@ -362,6 +372,7 @@ int main (int argc, char ** argv)
     GRID_ASSERT( CorrCompare>=0 && CorrCompare<=1 && (!CorrCompare || (P.Mode=="perturbative" && P.CorrPrecon=="mg" && P.CorrOperator=="old"
                                                                        && CorrProjectEnds==0 && !CorrBlockProject && !CorrOrthonormalize)) );
     GRID_ASSERT( DiagCoarseEig>=0 && (!DiagCoarseEig || (P.RunMultiGrid && P.DiagEvery)) );
+    GRID_ASSERT( DiagCoarseEigRestarts>=1 && DiagCoarseEigTol>0.0 && (DiagCoarseEigHarmonic==0 || DiagCoarseEigHarmonic==1) );
     GRID_ASSERT( BlockRepairTau>=0.0 && (BlockRepairTau==0.0 || (P.RunMultiGrid && P.MultiGrid.Setup.RetainSubspace
                  && (P.Mode=="recoarsen" || P.Mode=="refresh" || P.Mode=="perturbative" || P.Mode=="vcycle"))) );
     GRID_ASSERT( BlockRepairVectors>=1 && BlockRepairRounds>=1 && (BlockRepairSource==0 || BlockRepairSource==1) );
@@ -374,6 +385,8 @@ int main (int argc, char ** argv)
               << " CorrBlockProject " << CorrBlockProject << " KillAfterCaps " << KillAfterCaps
               << " CorrFineNstep " << CorrFineNstep << " CorrOrthonormalize " << CorrOrthonormalize
               << " CorrCompare " << CorrCompare << " DiagCoarseEig " << DiagCoarseEig
+              << " DiagCoarseEigRestarts " << DiagCoarseEigRestarts << " DiagCoarseEigTol " << DiagCoarseEigTol
+              << " DiagCoarseEigHarmonic " << DiagCoarseEigHarmonic
               << " BlockRepairTau " << BlockRepairTau << " BlockRepairVectors " << BlockRepairVectors
               << " BlockRepairSource " << BlockRepairSource << " BlockRepairRounds " << BlockRepairRounds << std::endl;
   }
@@ -582,25 +595,31 @@ int main (int argc, char ** argv)
   // the fraction of blocks with a smaller one (0: the most nearly dependent block).
   // Also w_top10, the sum of those ten weights, and w_lmin10 and w_lmin100, the weight
   // of P u on the 10 and 100 blocks with the smallest lmin.
-  // The Krylov-Schur run uses Nk = 3 DiagCoarseEig, Nm = 6 DiagCoarseEig, at most 40
-  // restarts and tolerance 1e-6 relative to the largest eigenvalue; ritz_est is its Ritz
-  // estimate per eigenvalue.  The caller's Nrhs is restored by the next solver's SetNrhs.
+  // The Krylov-Schur run uses Nk = 3 DiagCoarseEig, Nm = 6 DiagCoarseEig, at most
+  // DiagCoarseEigRestarts restarts and tolerance DiagCoarseEigTol relative to the largest
+  // eigenvalue; with DiagCoarseEigHarmonic 1, harmonic Ritz values with shift 0 and the
+  // smallest |lambda| kept.  ritz_est is its Ritz estimate per eigenvalue, and nconv the
+  // number of them below the tolerance: lam and u are eigenpairs only where resid << |lam|.
+  // The caller's Nrhs is restored by the next solver's SetNrhs.
   //////////////////////////////////////////////////////////////////////
   auto CoarseEig = [&](int traj,int step)
   {
     typedef Coarsening_t::CoarseVector       CVec;
     typedef Coarsening_t::CoarseCoarseVector CCVec;
     RealD t_ce = -usecond();
-    const int nev = DiagCoarseEig, nk = 3*DiagCoarseEig, nm = 6*DiagCoarseEig, restarts = 40;
-    const RealD tol = 1.0e-6;
+    const int nev = DiagCoarseEig, nk = 3*DiagCoarseEig, nm = 6*DiagCoarseEig, restarts = DiagCoarseEigRestarts;
+    const RealD tol = DiagCoarseEigTol;
     Coarsening.SetNrhs(1);
     GridBase *cg = Coarsening.CMrhs;
     NonHermitianLinearOperator<Coarsening_t::CoarseOperator,CVec> LinOpC(Coarsening.CoarseOpPV);
-    KrylovSchur<CVec> KS(LinOpC,cg,tol,EvalReSmall);
+    KrylovSchur<CVec> KS(LinOpC,cg,tol,DiagCoarseEigHarmonic ? EvalNormSmall : EvalReSmall);
     CVec v0(cg);
     GridParallelRNG eRNG(cg); eRNG.SeedFixedIntegers(std::vector<int>({31,32,33,34}));
     gaussian(eRNG,v0);
-    KS(v0,restarts,nm,nk,nev);
+    ComplexD shift0(0.0,0.0);
+    if ( DiagCoarseEigHarmonic ) KS(v0,restarts,nm,nk,nev,&shift0);
+    else                         KS(v0,restarts,nm,nk,nev);
+    const int nconv = KS.converged();
     std::vector<CVec> U = KS.getEvecs();
     std::vector<RealD> ritz = KS.getRitzEstimates();
     const int n = std::min(nev,(int)U.size());
@@ -672,7 +691,7 @@ int main (int argc, char ** argv)
     }
     t_ce = (t_ce+usecond())/1.0e6;
     std::cout << GridLogMessage << "QHMC-COARSE-EIG traj " << traj << " step " << step << " nev " << n
-              << " seconds " << t_ce << " ritz_est " << BasisList(ritz)
+              << " seconds " << t_ce << " nconv " << nconv << " ritz_est " << BasisList(ritz)
               << " lam_re " << BasisList(lre) << " lam_im " << BasisList(lim) << " resid " << BasisList(res)
               << " cc " << BasisList(ccf) << " pr " << BasisList(pr) << " rnorm " << BasisList(rn) << std::endl;
   };
