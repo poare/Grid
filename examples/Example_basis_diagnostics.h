@@ -271,6 +271,14 @@ inline void BasisBlockLocal(const LatticeComplexD &x, std::vector<ComplexD> &loc
   for (size_t i = 0; i < s.size(); i++) loc[i] = TensorRemove(s[i]);
 }
 
+/** The inverse of BasisBlockLocal: a block-level field from its sites on this rank, in local lexicographic order. */
+inline void BasisBlockUpload(const std::vector<ComplexD> &loc, LatticeComplexD &x)
+{
+  std::vector<TComplexD> s(loc.size());
+  for (size_t i = 0; i < loc.size(); i++) s[i]()()() = loc[i];
+  vectorizeFromLexOrdArray(s,x);
+}
+
 /** Per-block values loc (local lexicographic order) from every rank, by global block index. */
 inline void BasisBlockGather(GridBase *bgrid, const std::vector<RealD> &loc, std::vector<RealD> &all)
 {
