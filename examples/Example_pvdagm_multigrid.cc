@@ -134,6 +134,106 @@ void BasisNulliness(AOp &A, std::vector<Field> &basis, const std::string &label)
             << " nul_R " << snR/n << " nul_L " << snL/n << std::endl;
 }
 
+// --wdiag: global (unblocked) diagnostics of a basis X for A = PV^dag M, to test why a
+// left-only basis can fail as a Galerkin basis although it is left-null (6158601).
+// With G = X^dag X = L L^dag, H = X^dag A X and N = (AX)^dag (AX), in the orthonormal
+// coordinates Hh = L^{-1} H L^{-dag}, Nh = L^{-1} N L^{-dag}:
+//   WDIAG <label> RITZ       eigenvalues of Hh (global Galerkin operator), 10 smallest |lambda|
+//   WDIAG <label> FOV        extremes of the Hermitian part of Hh: min < 0 means the
+//                            global Galerkin operator's field of values contains 0
+//   WDIAG <label> SVGAL      smallest singular values of Hh
+//   WDIAG <label> SPANNUL    smallest singular values of A on span X, sqrt(eig Nh):
+//                            how right-null the span is (min_x |Ax|/|x|)
+// Hh is the global analogue of the blocked coarse operator, not the operator the solve uses.
+template<class AOp,class Field>
+void WBasisDiagnostic(AOp &A, std::vector<Field> &X, const std::string &label, Eigen::MatrixXcd &Linv)
+{
+  typedef Eigen::MatrixXcd CMat;
+  int n = X.size();
+  GridBase *g = X[0].Grid();
+  std::vector<Field> AX(n, g);
+  for(int k=0;k<n;k++) A.Op(X[k],AX[k]);
+  CMat G(n,n), H(n,n), N(n,n);
+  for(int i=0;i<n;i++) for(int j=0;j<n;j++){
+    G(i,j) = toStdCmplx(innerProduct(X[i],X[j]));
+    H(i,j) = toStdCmplx(innerProduct(X[i],AX[j]));
+    N(i,j) = toStdCmplx(innerProduct(AX[i],AX[j]));
+  }
+  AX.clear();
+  Eigen::LLT<CMat> llt(G);
+  Linv = llt.matrixL().solve(CMat::Identity(n,n));
+  CMat Hh = Linv * H * Linv.adjoint();
+  CMat Nh = Linv * N * Linv.adjoint();
+
+  auto PrintSorted = [&](const std::string &what, std::vector<std::complex<double>> v, int nmax){
+    std::sort(v.begin(), v.end(), [](auto a, auto b){ return std::abs(a) < std::abs(b); });
+    std::cout << GridLogMessage << "WDIAG " << label << " " << what;
+    for(int i=0;i<std::min(nmax,(int)v.size());i++) std::cout << " " << v[i];
+    std::cout << std::endl;
+  };
+
+  Eigen::ComplexEigenSolver<CMat> es(Hh);
+  std::vector<std::complex<double>> ritz(n);
+  int nneg = 0; RealD minre = 1e300;
+  for(int i=0;i<n;i++){ ritz[i] = es.eigenvalues()(i); if ( ritz[i].real() < 0 ) nneg++; minre = std::min(minre, ritz[i].real()); }
+  PrintSorted("RITZ", ritz, 10);
+  std::cout << GridLogMessage << "WDIAG " << label << " RITZ min Re " << minre << "  #Re<0 " << nneg << std::endl;
+
+  Eigen::SelfAdjointEigenSolver<CMat> fov(0.5*(Hh + Hh.adjoint()));
+  std::cout << GridLogMessage << "WDIAG " << label << " FOV Re in [" << fov.eigenvalues()(0) << ", "
+            << fov.eigenvalues()(n-1) << "]" << std::endl;
+
+  Eigen::JacobiSVD<CMat> svd(Hh);
+  std::cout << GridLogMessage << "WDIAG " << label << " SVGAL";
+  for(int i=n-1;i>=std::max(0,n-6);i--) std::cout << " " << svd.singularValues()(i);
+  std::cout << std::endl;
+
+  Eigen::SelfAdjointEigenSolver<CMat> ns(Nh);
+  std::cout << GridLogMessage << "WDIAG " << label << " SPANNUL";
+  for(int i=0;i<std::min(6,n);i++) std::cout << " " << std::sqrt(std::max(0.0,ns.eigenvalues()(i)));
+  std::cout << std::endl;
+}
+
+// --wdiag cross terms between the right basis V and a left basis X:
+//   WDIAG ANGLES   cosines of the principal angles between span V and span X (all of them)
+//   WDIAG PG       eigenvalues of the global Petrov-Galerkin pencil (X^dag V)^{-1} X^dag A V,
+//                  10 smallest |lambda|, and min Re.  Shamir with X = eta V: X^dag A V =
+//                  V^dag G5R5 M V and X^dag V = V^dag eta V are both Hermitian.
+template<class AOp,class Field>
+void WCrossDiagnostic(AOp &A, std::vector<Field> &V, std::vector<Field> &X,
+                      const Eigen::MatrixXcd &LinvV, const Eigen::MatrixXcd &LinvX)
+{
+  typedef Eigen::MatrixXcd CMat;
+  int nv = V.size(), nx = X.size();
+  GridBase *g = V[0].Grid();
+  CMat C(nx,nv), K(nx,nv);
+  Field t(g);
+  for(int j=0;j<nv;j++){
+    A.Op(V[j],t);
+    for(int i=0;i<nx;i++){
+      C(i,j) = toStdCmplx(innerProduct(X[i],V[j]));
+      K(i,j) = toStdCmplx(innerProduct(X[i],t));
+    }
+  }
+  CMat Ch = LinvX * C * LinvV.adjoint();
+  Eigen::JacobiSVD<CMat> svd(Ch);
+  std::cout << GridLogMessage << "WDIAG ANGLES cos";
+  for(int i=0;i<svd.singularValues().size();i++) std::cout << " " << svd.singularValues()(i);
+  std::cout << std::endl;
+  if ( nx == nv ) {
+    CMat Mpg = C.partialPivLu().solve(K);
+    Eigen::ComplexEigenSolver<CMat> es(Mpg);
+    std::vector<std::complex<double>> ev(nv);
+    RealD minre = 1e300;
+    for(int i=0;i<nv;i++){ ev[i] = es.eigenvalues()(i); minre = std::min(minre, ev[i].real()); }
+    std::sort(ev.begin(), ev.end(), [](auto a, auto b){ return std::abs(a) < std::abs(b); });
+    std::cout << GridLogMessage << "WDIAG PG";
+    for(int i=0;i<std::min(10,nv);i++) std::cout << " " << ev[i];
+    std::cout << "  min Re " << minre << "  cond(X^dag V) "
+              << Eigen::JacobiSVD<CMat>(C).singularValues()(0)/Eigen::JacobiSVD<CMat>(C).singularValues()(nv-1) << std::endl;
+  }
+}
+
 // Petrov-Galerkin with prolongator P and restriction W^dag = (eta P)^dag, Shamir.
 // eta = G5R5 PV^{-dag} = PV^{-1} G5R5 is Hermitian, so W^dag = P^dag eta and
 //   W^dag A P = P^dag eta PV^dag M P = P^dag G5R5 M P :
@@ -317,6 +417,14 @@ int main (int argc, char ** argv)
   //   build's first solve is right V[:n], and right V[:n/2] is the NBASIS/2 build's.
   bool pairedonly = GridCmdOptionExists(argv,argv+argc,"--paired-only");
   if ( pairedonly ) GRID_ASSERT( leftbasis );
+  // --wdiag (with --leftbasis): WDIAG lines (WBasisDiagnostic, WCrossDiagnostic above) for
+  //   V, the left basis, and the pair, before the left-basis solves.  Holds NBASIS extra
+  //   fine fields while it runs: meant for 16^3, not for a 48^3 GCD.
+  //   --wdiag-only: stop after the WDIAG lines (no left-basis solves).
+  bool wdiag     = GridCmdOptionExists(argv,argv+argc,"--wdiag");
+  bool wdiagonly = GridCmdOptionExists(argv,argv+argc,"--wdiag-only");
+  if ( wdiagonly ) wdiag = true;
+  if ( wdiag ) GRID_ASSERT( leftbasis && !pairedonly );
   if ( leftbasis ) {
     GRID_ASSERT( !krein );
     if ( P.MobiusC != 0.0 && !mobiusmap ) std::cout << GridLogMessage << "WARNING: --leftbasis with MobiusC != 0: eta V only approximately left-null (see --mobius-map)" << std::endl;
@@ -545,6 +653,18 @@ int main (int argc, char ** argv)
       std::cout << GridLogMessage << "PV MAP total " << tsum << " s, per vector " << tsum/nmap << " s" << std::endl;
     }
     BasisNulliness(PVdagM, left, "left");
+    if ( wdiag ) {
+      Eigen::MatrixXcd LinvV, LinvX;
+      WBasisDiagnostic(PVdagM, right, "right", LinvV);
+      WBasisDiagnostic(PVdagM, left,  "left",  LinvX);
+      WCrossDiagnostic(PVdagM, right, left, LinvV, LinvX);
+      std::vector<LatticeFermionD> pr(right.begin(), right.begin()+h);
+      pr.insert(pr.end(), left.begin(), left.begin()+h);
+      Eigen::MatrixXcd LinvP;
+      WBasisDiagnostic(PVdagM, pr, "paired", LinvP);
+      pr.clear();
+      if ( wdiagonly ) { Grid_finalize(); return 0; }
+    }
     // Fewest fine vectors alive at once: build the paired set first, then hand each
     // basis to RunBasis by move (it takes its argument by value), so no basis is copied.
     std::vector<LatticeFermionD> mix(right.begin(), right.begin()+h);
