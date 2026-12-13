@@ -41,13 +41,21 @@ Author: Patrick Oare
 // each rebuild, on each block b,
 //
 //   G_b = V_b^dag V_b = sum_k sigma_k^2 g_k g_k^dag,   sigma_1 >= ... >= sigma_n,
-//   u_k|_b = sum_j (g_k)_j V_j|_b,                     k = 1 .. NBASIS,
+//   S_b = span{V_b g_k : k <= NBASIS},                the top-NBASIS singular subspace,
+//   u_k|_b = Pi_{S_b} v_k|_b = sum_j (Gk Gk^dag)_{jk} V_j|_b,   k = 1 .. NBASIS,
 //
-// the top-NBASIS singular subspace of V_b (u_k|_b orthogonal on b, of norm
-// sigma_k), and the u_k, normalised globally, are the coarsening's rawNull.  Not
-// divided by sigma_k: block-orthonormal input projects to e_k on every block,
-// which PVdagMMultiGridCoarsening's GramGuard rejects as a leak (6163379).  The
-// coarse space depends only on each block's span, so the scale does not change it.  The p smallest directions of each block are dropped; V
+// with Gk = [g_1 .. g_NBASIS] (n x NBASIS) and v_k the first NBASIS raw vectors;
+// the u_k are the coarsening's rawNull.  The coarse space depends only on each
+// block's span, S_b.  The coarse-coarse level's basis is the coarse image of
+// rawNull, P^dag u_k = P^dag v_k, the images of the raw near-null vectors.  Two
+// earlier choices failed: u_k|_b = V_b g_k / sigma_k (6163379) is
+// block-orthonormal, so it projects to e_k on every block, and
+// PVdagMMultiGridCoarsening's GramGuard rejects that as a leak.  u_k|_b = V_b g_k
+// (6165518) puts the k-th singular direction of each block, unrelated from block
+// to block, into u_k, so its coarse image is scrambled across the coarse lattice
+// and the coarse solve took 69 steps instead of 13.  A combination of the u_k
+// that is small on b lies in S_b, so block orthonormalization cannot amplify a
+// direction outside it.  The p smallest directions of each block are dropped; V
 // itself is never changed by the cut.  The plain SVD of V_b, not of the
 // column-normalised C_b of the diagnostics, so a vector nearly absent from b
 // carries little weight there.  The cut is skipped when V has not moved since the
@@ -100,7 +108,7 @@ int main (int argc, char ** argv)
     std::vector<Eigen::MatrixXcd> Gb;
     BasisBlockGram<LatticeFermionD>(Vraw,D.FGrid,CutGrid,lmin,kappa,deff,pres,gmean,taus,rank,logspec,glspec,&Gb);
     t_gram += usecond();
-    // c_b(j,k) = (g_k)_j for the top m eigenpairs of G_b
+    // c_b(j,k) = (Gk Gk^dag)_{jk}, k < m: the projector onto the top m eigenvectors of G_b
     RealD t_eig = -usecond();
     std::vector<Eigen::MatrixXcd> Cb(nloc);
     std::vector<RealD> keep(nloc), drop(nloc);
@@ -109,13 +117,14 @@ int main (int argc, char ** argv)
       Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> es(G);   // ascending
       Eigen::VectorXd s2 = es.eigenvalues();
       GRID_ASSERT( s2(n-m) > 0.0 );
-      Cb[b] = es.eigenvectors().rightCols(m);
+      const Eigen::MatrixXcd Gk = es.eigenvectors().rightCols(m);
+      Cb[b] = Gk * Gk.topRows(m).adjoint();
       keep[b] = s2(n-m)/s2(n-1);
       drop[b] = std::max(s2.head(n-m).sum(),0.0)/s2.sum();
     }
     Gb.clear(); Gb.shrink_to_fit();
     t_eig += usecond();
-    // u_k = sum_j c_b(j,k) V_j on each block
+    // u_k = sum_j c_b(j,k) V_j = Pi_S v_k on each block
     RealD t_form = -usecond();
     LatticeComplexD coef(CutGrid);
     std::vector<ComplexD> x(nloc);
@@ -127,7 +136,6 @@ int main (int argc, char ** argv)
         BasisBlockUpload(x,coef);
         blockZAXPY(U[k],coef,Vraw[j],U[k]);
       }
-      U[k] = U[k]*std::pow(norm2(U[k]),-0.5);
     }
     t_form += usecond();
     D.basis_moved = false;
