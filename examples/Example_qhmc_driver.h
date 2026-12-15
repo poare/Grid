@@ -115,6 +115,9 @@ Author: Patrick Oare
 //   DiagCoarseEigHarmonic  DiagCoarseEig: 1 uses harmonic Ritz values with shift 0 and keeps
 //                     the smallest |lambda| (EvalNormSmall), which targets eigenvalues near 0
 //                     better than the standard Ritz values; 0: standard, smallest real part
+//   DiagCoarseEigInverse  DiagCoarseEig: >0 that many fine inverse-iteration steps from P u of
+//                     the two lowest coarse eigenvectors, with the MG solver, on each DiagEvery
+//                     step with an MG solve (QHMC-COARSE-EIG-INV); 0: off
 //   CorrKick          >0: v -> v + CorrKick |v| eta/|eta|, eta Gaussian, on every basis vector
 //                     (KickBasis, own RNG, so the MD sources are unchanged), right before the
 //                     update on a kick step, so the update and rebuild see the kicked basis.
@@ -244,7 +247,7 @@ struct QHMCParams : Serializable {
 struct QHMCOptional {
   int SolveMGEvery = 1, CorrIterations = 0, CorrProjectEnds = 0, CorrBlockProject = 0, KillAfterCaps = 0;
   int CorrFineNstep = 0, CorrOrthonormalize = 0, CorrCompare = 0;
-  int DiagCoarseEig = 0, DiagCoarseEigRestarts = 40, DiagCoarseEigHarmonic = 0;
+  int DiagCoarseEig = 0, DiagCoarseEigRestarts = 40, DiagCoarseEigHarmonic = 0, DiagCoarseEigInverse = 0;
   RealD DiagCoarseEigTol = 1.0e-6;
   RealD CorrKick = 0.0;
   int CorrKickEvery = 1;
@@ -280,6 +283,7 @@ inline bool ReadQHMCParams(int argc,char **argv,QHMCParams &P,QHMCOptional &O)
                                                            {"DiagCoarseEig",&O.DiagCoarseEig},
                                                            {"DiagCoarseEigRestarts",&O.DiagCoarseEigRestarts},
                                                            {"DiagCoarseEigHarmonic",&O.DiagCoarseEigHarmonic},
+                                                           {"DiagCoarseEigInverse",&O.DiagCoarseEigInverse},
                                                            {"CorrKickEvery",&O.CorrKickEvery}});
       optional.insert(optional.end(),O.extra.begin(),O.extra.end());
       for(auto &o : optional) if ( RD.push(o.first) ) { RD.pop(); read(RD,o.first,*o.second); }
@@ -327,6 +331,7 @@ inline bool ReadQHMCParams(int argc,char **argv,QHMCParams &P,QHMCOptional &O)
   GRID_ASSERT( O.CorrFineNstep>=0 );
   GRID_ASSERT( O.CorrOrthonormalize>=0 && O.CorrOrthonormalize<=1 );
   GRID_ASSERT( O.DiagCoarseEig>=0 && (!O.DiagCoarseEig || P.DiagEvery) );
+  GRID_ASSERT( O.DiagCoarseEigInverse>=0 && (!O.DiagCoarseEigInverse || O.DiagCoarseEig) );
   GRID_ASSERT( O.DiagCoarseEigRestarts>=1 && O.DiagCoarseEigTol>0.0 && (O.DiagCoarseEigHarmonic==0 || O.DiagCoarseEigHarmonic==1) );
   if ( O.CorrKickShape.empty() ) O.CorrKickShape = "global";
   GRID_ASSERT( O.CorrKick>=0.0 && O.CorrKickEvery>=1 && (O.CorrKickShape=="global" || O.CorrKickShape=="site") );
@@ -339,7 +344,7 @@ inline bool ReadQHMCParams(int argc,char **argv,QHMCParams &P,QHMCOptional &O)
             << " CorrFineNstep " << O.CorrFineNstep << " CorrOrthonormalize " << O.CorrOrthonormalize
             << " DiagCoarseEig " << O.DiagCoarseEig
             << " DiagCoarseEigRestarts " << O.DiagCoarseEigRestarts << " DiagCoarseEigTol " << O.DiagCoarseEigTol
-            << " DiagCoarseEigHarmonic " << O.DiagCoarseEigHarmonic
+            << " DiagCoarseEigHarmonic " << O.DiagCoarseEigHarmonic << " DiagCoarseEigInverse " << O.DiagCoarseEigInverse
             << " CorrKick " << O.CorrKick << " CorrKickEvery " << O.CorrKickEvery << " CorrKickShape " << O.CorrKickShape;
   for(auto &o : O.extra) std::cout << " " << o.first << " " << *o.second;
   std::cout << std::endl;
@@ -437,6 +442,7 @@ public:
     s.DiagCR = P.DiagCR; s.DiagCRVectors = P.DiagCRVectors;
     s.DiagCoarseEig = O.DiagCoarseEig; s.DiagCoarseEigRestarts = O.DiagCoarseEigRestarts;
     s.DiagCoarseEigHarmonic = O.DiagCoarseEigHarmonic; s.DiagCoarseEigTol = O.DiagCoarseEigTol;
+    s.DiagCoarseEigInverse = O.DiagCoarseEigInverse;
     return s;
   }
 
@@ -512,6 +518,17 @@ public:
     Solver.Solve(src,sol);
   }
 
+  // The inverse-iteration solves under another name, so qhmc_compact does not count
+  // them as force solves
+  RealD CoarseEigInverse(Solver_t &Solver,int traj,int step)
+  {
+    Solver.L1PGCR.Name("Finv");
+    RealD t = Diag.CoarseEigInverse(traj,step,P.Nrhs,
+                [&](std::vector<LatticeFermionD> &s,std::vector<LatticeFermionD> &x){ Solver.Solve(s,x); });
+    Solver.L1PGCR.Name("Fouter");
+    return t;
+  }
+
   void Rebuild(void)
   {
     if ( PreRebuild ) PreRebuild();
@@ -580,6 +597,10 @@ public:
 
     RunSolve(P.Nrhs);
     if ( P.SolveSingleRHS && P.Nrhs != 1 ) RunSolve(1);
+    if ( O.DiagCoarseEigInverse ) {
+      Solver_t Solver(Ddwf,Dpv,DdwfF,DpvF,Coarsening,P.MultiGrid,P.Nrhs);
+      CoarseEigInverse(Solver,0,0);
+    }
   }
 
   //////////////////////////////////////////////////////////////////////
@@ -904,6 +925,7 @@ public:
                   << " vc_calls " << V64.Calls+V32.Calls << " vc_fine " << (V64.TimeFine+V32.TimeFine)/1.0e6
                   << " vc_project " << (V64.TimeProject+V32.TimeProject)/1.0e6 << " vc_coarse " << (V64.TimeCoarse+V32.TimeCoarse)/1.0e6
                   << " vc_promote " << (V64.TimePromote+V32.TimePromote)/1.0e6 << " vc_smooth " << (V64.TimeSmooth+V32.TimeSmooth)/1.0e6 << std::endl;
+        if ( O.DiagCoarseEigInverse && Diag.DiagStep(step) ) t_solve -= CoarseEigInverse(Solver,traj,step)*1.0e6;
       }
       t_solve = (t_solve+usecond())/1.0e6;
     }

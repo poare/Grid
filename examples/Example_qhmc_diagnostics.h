@@ -91,6 +91,22 @@ Author: Patrick Oare
 // the fraction of blocks with a smaller one (0: the most nearly dependent block).
 // Also w_top10, the sum of those ten weights, and w_lmin10 and w_lmin100, the weight
 // of P u on the 10 and 100 blocks with the smallest lmin.
+// QHMC-COARSE-EIG-INV (DiagCoarseEigInverse > 0): inverse iteration at the fine level
+// from the first two coarse eigenvectors, to tell a fine near-zero mode from one the
+// projection makes.  x_0 = P u/||P u||, x_{i+1} = A^{-1} x_i/||A^{-1} x_i||, with A^{-1}
+// the MG force solver (its own tolerance), DiagCoarseEigInverse steps.  Per step and vector:
+//   rnorm       ||A x_i||, the fine nulliness of x_i in the norm of rnorm on QHMC-COARSE-EIG
+//   rq          <x_i|A|x_i>
+//   ovl         |<x_0|x_i>|
+//   inP         ||P P^dag x_i||^2, the part of x_i in range(P)
+//   w_clu       the weight of x_i on the ten blocks where P u is largest (w_top10 of LOC)
+//   pr_blk      participation ratio of x_i over blocks, as pr over coarse sites
+//   solve_res   ||x_{i-1} - A y||/||x_{i-1}||, y the solver's answer; the step means
+//               nothing where this is not small
+// A fine low mode near P u: rnorm falls well below the basis vectors' own (rnorm on
+// QHMC-DIAG-TEST) and x_i stays on the cluster (w_clu near w_top10).  No such mode:
+// rnorm stalls near the basis level and x_i spreads out (w_clu and ovl fall, pr_blk
+// rises).  Inverse iteration on a non-normal A can move non-monotonically for a few steps.
 // The Krylov-Schur run uses Nk = 3 DiagCoarseEig, Nm = 6 DiagCoarseEig, at most
 // DiagCoarseEigRestarts restarts and tolerance DiagCoarseEigTol relative to the largest
 // eigenvalue; with DiagCoarseEigHarmonic 1, harmonic Ritz values with shift 0 and the
@@ -105,7 +121,7 @@ struct QHMCDiagSettings {
   int DiagEvery = 0, DiagTest = 10, DiagTestRegen = 0, DiagReference = 1;
   std::vector<int> DiagTestRounds = {3};
   int DiagBlockGram = 0, DiagBlockNul = 0, DiagCR = 0, DiagCRVectors = 2;
-  int DiagCoarseEig = 0, DiagCoarseEigRestarts = 40, DiagCoarseEigHarmonic = 0;
+  int DiagCoarseEig = 0, DiagCoarseEigRestarts = 40, DiagCoarseEigHarmonic = 0, DiagCoarseEigInverse = 0;
   RealD DiagCoarseEigTol = 1.0e-6;
 };
 
@@ -132,6 +148,8 @@ public:
   const int DiagChunk = 10;
   GridCartesian *BlockGrid;
   std::vector<LatticeFermionD> *Basis;          // the basis diagnosed: the coarsening's raw basis, or a driver's own raw set
+  std::vector<LatticeFermionD> CoarseLow;          // P u/||P u|| of the first two coarse eigenvectors (DiagCoarseEigInverse)
+  std::vector<std::vector<int64_t> > CoarseLowTop; // their ten largest blocks
 
   QHMCDiagnostics(const QHMCDiagSettings &s,Coarsening_t &C,Op_t &A,GridCartesian *fgrid,MGCoarseGrids &cgrids,MGFineGridsF &fgridsf)
     : S(s), Coarsening(C), PVdagM(A), FGrid(fgrid), CGrids(cgrids), FGridsF(fgridsf), RNGtest(fgrid), RNGcr(fgrid),
@@ -191,6 +209,7 @@ public:
     LatticeComplexD ipb(BlockGrid);
     std::vector<ComplexD> locb;
     std::vector<RealD> wloc, w;
+    CoarseLow.clear(); CoarseLowTop.clear();
     for(int k=0;k<n;k++){
       u = U[k];
       u = u*(1.0/std::sqrt(norm2(u)));
@@ -236,6 +255,10 @@ public:
           loc << ":" << w[top[i]] << ":" << lmin[top[i]] << ":" << lrank[top[i]];
         }
         std::cout << GridLogMessage << loc.str() << std::endl;
+        if ( S.DiagCoarseEigInverse ) {
+          CoarseLow.push_back(Pu[0]*(1.0/std::sqrt(norm2(Pu[0]))));
+          CoarseLowTop.push_back(std::vector<int64_t>(top.begin(),top.begin()+10));
+        }
       }
     }
     t_ce = (t_ce+usecond())/1.0e6;
@@ -243,6 +266,65 @@ public:
               << " seconds " << t_ce << " nconv " << nconv << " ritz_est " << BasisList(ritz)
               << " lam_re " << BasisList(lre) << " lam_im " << BasisList(lim) << " resid " << BasisList(res)
               << " cc " << BasisList(ccf) << " pr " << BasisList(pr) << " rnorm " << BasisList(rn) << std::endl;
+  }
+
+  // Inverse iteration from the P u that CoarseEig kept.  Solve(src,sol) solves A sol = src
+  // for nr right-hand sides at once.  Returns its seconds.
+  template<class Solve_t>
+  RealD CoarseEigInverse(int traj,int step,int nr,const Solve_t &Solve)
+  {
+    if ( !S.DiagCoarseEigInverse || CoarseLow.empty() ) return 0.0;
+    RealD t_inv = -usecond();
+    const int nv = CoarseLow.size();
+    std::vector<LatticeFermionD> X(CoarseLow), src(nr,FGrid), sol(nr,FGrid), PPx(1,FGrid), Xk(1,FGrid);
+    LatticeFermionD Ax(FGrid);
+    std::vector<RealD> sres(nv,0.0);
+    LatticeComplexD ipb(BlockGrid);
+    std::vector<ComplexD> locb;
+    std::vector<RealD> wloc, w;
+    for(int it=0; it<=S.DiagCoarseEigInverse; it++){
+      if ( it > 0 ) {
+        for(int c=0;c<nv;c+=nr){
+          for(int j=0;j<nr;j++){ src[j] = X[std::min(c+j,nv-1)]; sol[j] = Zero(); }  // pad by repeating
+          Solve(src,sol);
+          for(int j=0;j<nr && c+j<nv;j++){
+            PVdagM.Op(sol[j],Ax);
+            Ax = src[j] - Ax;
+            sres[c+j] = std::sqrt(norm2(Ax)/norm2(src[j]));
+            X[c+j] = sol[j]*(1.0/std::sqrt(norm2(sol[j])));
+          }
+        }
+      }
+      Coarsening.SetNrhs(1);
+      CVec cv(Coarsening.CMrhs);
+      for(int k=0;k<nv;k++){
+        PVdagM.Op(X[k],Ax);
+        ComplexD rq  = innerProduct(X[k],Ax);
+        RealD    rn  = std::sqrt(norm2(Ax));
+        RealD    ovl = abs(innerProduct(CoarseLow[k],X[k]));
+        Xk[0] = X[k];
+        Coarsening.MrhsProjectorL1.blockProject(Xk,cv);      // P^dag x
+        Coarsening.MrhsProjectorL1.blockPromote(PPx,cv);     // P P^dag x
+        RealD inP = norm2(PPx[0]);
+        blockInnerProductD(ipb,X[k],X[k]);                   // ||x||_b^2
+        BasisBlockLocal(ipb,locb);
+        wloc.resize(locb.size());
+        for(size_t b=0;b<locb.size();b++) wloc[b] = real(locb[b]);
+        BasisBlockGather(BlockGrid,wloc,w);
+        RealD s1 = 0.0, s2 = 0.0, wclu = 0.0;
+        for(auto x : w){ s1 += x; s2 += x*x; }
+        for(auto b : CoarseLowTop[k]) wclu += w[b]/s1;
+        RealD prb = s1*s1/(w.size()*s2);
+        std::cout << GridLogMessage << "QHMC-COARSE-EIG-INV traj " << traj << " step " << step
+                  << " vec " << k << " it " << it << " rnorm " << rn << " rq " << real(rq) << "," << imag(rq)
+                  << " ovl " << ovl << " inP " << inP << " w_clu " << wclu << " pr_blk " << prb
+                  << " solve_res " << sres[k] << std::endl;
+      }
+    }
+    t_inv = (t_inv+usecond())/1.0e6;
+    std::cout << GridLogMessage << "QHMC-COARSE-EIG-INV traj " << traj << " step " << step
+              << " seconds " << t_inv << std::endl;
+    return t_inv;
   }
 
   // Principal cosines as mean sin^2, smallest cosine, and counts above 0.99 and 0.9
