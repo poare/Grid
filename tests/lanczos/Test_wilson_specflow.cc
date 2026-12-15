@@ -42,10 +42,16 @@ namespace Grid {
 
 struct LanczosParameters: Serializable {
   GRID_SERIALIZABLE_CLASS_MEMBERS(LanczosParameters,
-		  		RealD, mass , 
+		  		RealD, mass ,
 	  			RealD, ChebyLow,
 	  			RealD, ChebyHigh,
-	  			Integer, ChebyOrder)
+	  			Integer, ChebyOrder,
+	  			RealD, MassStep,
+	  			RealD, MassEnd,
+	  			Integer, Nstop)
+// MassStep, MassEnd, Nstop: the scan is mass, mass + MassStep, ... down to MassEnd (inclusive), with the
+// Nstop lowest |h| printed at each mass. The XML reader leaves a missing field at 0, so MassStep >= 0,
+// MassEnd >= mass and Nstop <= 0 mean "not given" and fall back to the original -0.1, -4.9 and 10.
 //                                  Integer, StartTrajectory,
 //                                  Integer, Trajectories, /* @brief Number of sweeps in this run */
 //                                  bool, MetropolisTest,
@@ -58,6 +64,9 @@ struct LanczosParameters: Serializable {
   LanczosParameters() {
     ////////////////////////////// Default values
       mass = 0;
+      MassStep = -0.1;
+      MassEnd  = -4.9;
+      Nstop    = 10;
 //    MetropolisTest    = true;
 //    NoMetropolisUntil = 10;
 //    StartTrajectory   = 0;
@@ -158,9 +167,18 @@ int main(int argc, char** argv) {
   }
 
   mass=LanParams.mass;
+  RealD MassStart = LanParams.mass;
+  RealD MassStep  = ( LanParams.MassStep < 0.0 )       ? LanParams.MassStep : -0.1;
+  RealD MassEnd   = ( LanParams.MassEnd  < MassStart ) ? LanParams.MassEnd  : -4.9;
+  if ( LanParams.Nstop > 0 ) Nstop = LanParams.Nstop;
+  GRID_ASSERT( Nstop <= Nk );
+  // mass_k = MassStart + k MassStep, computed from k so the printed masses do not drift; MassEnd inclusive
+  int NMass = 1 + (int)std::floor( (MassEnd - MassStart)/MassStep + 0.5 );
+  std::cout << GridLogMessage << "Spectral flow: mass " << MassStart << " to " << MassEnd << " in steps of "
+            << MassStep << " (" << NMass << " masses), Nstop " << Nstop << std::endl;
 
-
-while ( mass > - 5.0){
+for (int k = 0; k < NMass; k++) {
+  mass = MassStart + k*MassStep;
   FermionOp WilsonOperator(Umu,*FGrid,*FrbGrid,mass);
   MdagMLinearOperator<FermionOp,FermionField> HermOp(WilsonOperator); /// <-----
   //SchurDiagTwoOperator<FermionOp,FermionField> HermOp(WilsonOperator);
@@ -204,7 +222,6 @@ while ( mass > - 5.0){
     std::cout << mass << " : " << eval[i]  << " " << real(dot) << " " << imag(dot)  << std::endl ;
   }
   src  = evec[0]+evec[1]+evec[2];
-  mass += -0.1;
 }
 
   Grid_finalize();
