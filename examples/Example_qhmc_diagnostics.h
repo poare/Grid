@@ -112,7 +112,8 @@ Author: Patrick Oare
 // eigenvalue; with DiagCoarseEigHarmonic 1, harmonic Ritz values with shift 0 and the
 // smallest |lambda| kept.  ritz_est is its Ritz estimate per eigenvalue, and nconv the
 // number of them below the tolerance: lam and u are eigenpairs only where resid << |lam|.
-// The caller's Nrhs is restored by the next solver's SetNrhs.
+// The caller's Nrhs is restored by the next solver's SetNrhs.  CoarseEigInverse runs
+// inside a live Solver and must not call SetNrhs.
 //
 
 NAMESPACE_BEGIN(Grid);
@@ -276,7 +277,9 @@ public:
     if ( !S.DiagCoarseEigInverse || CoarseLow.empty() ) return 0.0;
     RealD t_inv = -usecond();
     const int nv = CoarseLow.size();
-    std::vector<LatticeFermionD> X(CoarseLow), src(nr,FGrid), sol(nr,FGrid), PPx(1,FGrid), Xk(1,FGrid);
+    std::vector<LatticeFermionD> X(CoarseLow), src(nr,FGrid), sol(nr,FGrid);
+    std::vector<RealD> inPv(nv);
+    GRID_ASSERT( Coarsening.nrhs == nr );   // the live Solver's grids; never SetNrhs here
     LatticeFermionD Ax(FGrid);
     std::vector<RealD> sres(nv,0.0);
     LatticeComplexD ipb(BlockGrid);
@@ -295,17 +298,24 @@ public:
           }
         }
       }
-      Coarsening.SetNrhs(1);
-      CVec cv(Coarsening.CMrhs);
+      // ||P P^dag x||^2 at the solver's Nrhs, padded as the solve is.  SetNrhs here would
+      // free the coarse grids the live Solver's V-cycle holds (6182712: every Finv solve
+      // ran without a working coarse correction).
+      {
+        CVec cv(Coarsening.CMrhs);
+        for(int c=0;c<nv;c+=nr){
+          for(int j=0;j<nr;j++) src[j] = X[std::min(c+j,nv-1)];
+          Coarsening.MrhsProjectorL1.blockProject(src,cv);   // P^dag x
+          Coarsening.MrhsProjectorL1.blockPromote(sol,cv);   // P P^dag x
+          for(int j=0;j<nr && c+j<nv;j++) inPv[c+j] = norm2(sol[j]);
+        }
+      }
       for(int k=0;k<nv;k++){
         PVdagM.Op(X[k],Ax);
         ComplexD rq  = innerProduct(X[k],Ax);
         RealD    rn  = std::sqrt(norm2(Ax));
         RealD    ovl = abs(innerProduct(CoarseLow[k],X[k]));
-        Xk[0] = X[k];
-        Coarsening.MrhsProjectorL1.blockProject(Xk,cv);      // P^dag x
-        Coarsening.MrhsProjectorL1.blockPromote(PPx,cv);     // P P^dag x
-        RealD inP = norm2(PPx[0]);
+        RealD inP = inPv[k];
         blockInnerProductD(ipb,X[k],X[k]);                   // ||x||_b^2
         BasisBlockLocal(ipb,locb);
         wloc.resize(locb.size());
