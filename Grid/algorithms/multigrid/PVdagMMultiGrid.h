@@ -256,6 +256,7 @@ public:
   GridCartesian                     *CMrhs;      // transient solve grids, owned
   GridCartesian                     *CCMrhs;
   int                                nrhs;
+  RealD                              Shift;      // sigma of the last Coarsen: L2 = P_2^dag (A_c + sigma) P_2
 
   PVdagMMultiGridCoarsening(MGCoarseGrids &_Grids, MGFineGridsF &_GridsF, const MGSetupParams &P, int hops=2)
     : Grids(_Grids),
@@ -268,7 +269,8 @@ public:
       DenseCC(nullptr),
       CMrhs(nullptr),
       CCMrhs(nullptr),
-      nrhs(-1)
+      nrhs(-1),
+      Shift(0.0)
   {};
 
   ~PVdagMMultiGridCoarsening()
@@ -324,9 +326,16 @@ public:
   // SloppyComms: the coarsening builds the PRECONDITIONER, so its
   // halos follow the FineSloppyComms policy, restored EXACT on exit).
   ////////////////////////////////////////////////////////////////////
+  //
+  // shift > 0 coarsens L2 from A_c + shift instead of A_c.  P_2 is block
+  // orthonormal, so L2 = P_2^dag A_c P_2 + shift and the dense bottom
+  // inverts it: the bottom of a V-cycle for A_c + shift.  A_c itself
+  // (CoarseOpPV) is never shifted; a solver built on this coarsening must be
+  // given the same shift (PVdagMMultiGridSolver asserts it).
   template<class PVdagMOp>
-  void Coarsen(PVdagMOp &FineOp, int retain_basis=0)
+  void Coarsen(PVdagMOp &FineOp, int retain_basis=0, RealD shift=0.0)
   {
+    GRID_ASSERT( shift >= 0.0 );
     GRID_ASSERT( rawNull.size() == nbasis );
 
     // L1: working copy of the raw fine basis, orthonormalised in place
@@ -362,10 +371,13 @@ public:
     // L2: the L1 operator is natively multiRHS at the batch grid
     CoarseOpL2.SetGrid(Grids.CoarseCoarseBatch);
     NonHermitianLinearOperator<CoarseOperator,CoarseVector> LinOpCoarse(CoarseOpPV);
+    ShiftedLinearOperator<CoarseVector> ShiftedLinOpCoarse(shift,LinOpCoarse);
     std::cout << GridLogMessage << "PVdagMMultiGridCoarsening: L2 CoarsenOperator, batch "
-              << Grids.batch << std::endl;
+              << Grids.batch << ", shift " << shift << std::endl;
     MrhsProjectorL2.Allocate(nbasis,Grids.Coarse5d,Grids.CoarseCoarse5d);
-    CoarseOpL2.CoarsenOperator(LinOpCoarse,Grids.CoarseBatch,psi,Grids.CoarseCoarse5d,MrhsProjectorL2);
+    if ( shift==0.0 ) CoarseOpL2.CoarsenOperator(LinOpCoarse       ,Grids.CoarseBatch,psi,Grids.CoarseCoarse5d,MrhsProjectorL2);
+    else              CoarseOpL2.CoarsenOperator(ShiftedLinOpCoarse,Grids.CoarseBatch,psi,Grids.CoarseCoarse5d,MrhsProjectorL2);
+    Shift = shift;
     {
       std::vector<CoarseCoarseVector> psi_cc(nbasis,Grids.CoarseCoarse5d);
       MrhsProjectorL2.blockProject(rawPsi,psi_cc); // RAW vectors in
@@ -554,6 +566,11 @@ public:
   TrivialPrecon<FineField>                      simple_fine;
   TrivialPrecon<CoarseVector>                   simpleC;
   NonHermitianLinearOperator<CoarseOperator,CoarseVector> LinOpC;
+  // The coarse Krylov solves A_c + CoarseShift; the plain LinOpC when it is 0,
+  // so the unshifted chain is the old one exactly.
+  RealD                                         CoarseShift;
+  ShiftedLinearOperator<CoarseVector>           ShiftedKrylovC;
+  LinearOperatorBase<CoarseVector>             &KrylovC;
   ShiftedLinearOperator<CoarseVector>           ShiftedC;
   MrhsDenseCCSolve<DenseBottom,CoarseCoarseVector> ccSolve;
   CoarseKrylov_t                                CoarseSmootherGCR;
@@ -573,20 +590,25 @@ public:
   MrhsPGCRNonHermitian<FineField>               L1PGCR;
 
   PVdagMMultiGridSolver(Matrix &Ddwf, Matrix &Dpv, MatrixF &DdwfF, MatrixF &DpvF,
-                        Coarsening &_C, const PVdagMMultiGridParams &P, int nr)
+                        Coarsening &_C, const PVdagMMultiGridParams &P, int nr, RealD coarse_shift=0.0)
     : C(_C), Params(P), nrhs(nr),
       _regrid((C.SetNrhs(nr),0)),              // members below capture C.CMrhs/C.CCMrhs
       PVdagM(Ddwf,Dpv),
       ShiftedPVdagM(P.FineSmoother.Shift,Ddwf,Dpv),
       LinOpC(C.CoarseOpPV),
-      ShiftedC(P.CoarseSmoother.Shift,LinOpC),
+      CoarseShift(coarse_shift),
+      ShiftedKrylovC(coarse_shift,LinOpC),
+      KrylovC(coarse_shift==0.0 ? (LinearOperatorBase<CoarseVector> &)LinOpC
+                                : (LinearOperatorBase<CoarseVector> &)ShiftedKrylovC),
+      // The smoother's shift is relative to the operator it smooths, A_c + CoarseShift
+      ShiftedC(P.CoarseSmoother.Shift+coarse_shift,LinOpC),
       ccSolve(*C.DenseCC,nr),
       // Coarse smoother: one preconditioned restart of nstep GCR steps.
       CoarseSmootherGCR(0.01,1,ShiftedC,simpleC,P.CoarseSmoother.Mmax,P.CoarseSmoother.Nstep),
-      L2to3Precon(LinOpC,CoarseSmootherGCR,C.MrhsProjectorL2,ccSolve,
+      L2to3Precon(KrylovC,CoarseSmootherGCR,C.MrhsProjectorL2,ccSolve,
                   C.Grids.Coarse5d,C.Grids.CoarseCoarse5d,C.CCMrhs,nr),
       // Coarse Krylov: Order/16 restarts of 16 steps.
-      L2PGCR(P.CoarseSolver.Tol,P.CoarseSolver.Order/16,LinOpC,L2to3Precon,P.CoarseSolver.Mmax,16),
+      L2PGCR(P.CoarseSolver.Tol,P.CoarseSolver.Order/16,KrylovC,L2to3Precon,P.CoarseSolver.Mmax,16),
       // Fine smoother: one restart of nstep GCR steps, tolerance 0 = fixed work.
       SmootherGCR(0.0,1,ShiftedPVdagM,simple_fine,P.FineSmoother.Mmax,P.FineSmoother.Nstep),
       ThreeLevelPrecon(PVdagM,SmootherGCR,C.MrhsProjectorL1,L2PGCR,C.Grids.Coarse5d,C.CMrhs),
@@ -602,6 +624,12 @@ public:
              P.Outer.Mmax,P.Outer.Nstep)
   {
     GRID_ASSERT( C.DenseCC != nullptr );
+    // The dense bottom inverts P_2^dag (A_c + C.Shift) P_2: it must be the bottom of THIS chain
+    if ( C.Shift != CoarseShift ) {
+      std::cout << GridLogError << "PVdagMMultiGridSolver: coarse shift " << CoarseShift
+                << " but the coarsening was built with shift " << C.Shift << std::endl;
+      GRID_ASSERT(0);
+    }
 
     CoarseSmootherGCR.Level(2);
     CoarseSmootherGCR.Name("Csmoother");
@@ -637,6 +665,9 @@ public:
     const bool sloppy = Params.Setup.FineSloppyComms;
     const bool pfp32  = (Params.Setup.FinePrecision==MGPrecision::fp32);
     std::cout << GridLogMessage << "PVdagMMultiGridSolver: Nrhs " << nr << std::endl;
+    if ( CoarseShift != 0.0 )
+      std::cout << GridLogMessage << "  coarse Krylov      : A_c + " << CoarseShift
+                << " (dense bottom and smoother shifted with it; the fine level is not)" << std::endl;
     std::cout << GridLogMessage << "  outer Krylov       : fp64, halos EXACT (the true residual is measured here)" << std::endl;
     std::cout << GridLogMessage << "  preconditioner fine: " << (pfp32 ? "fp32 (seam at the outer Krylov)" : "fp64")
               << ", halos " << (sloppy ? (pfp32 ? "SLOPPY bf16 wire" : "SLOPPY fp32 wire") : "exact") << std::endl;

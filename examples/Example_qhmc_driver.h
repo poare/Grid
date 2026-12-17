@@ -127,6 +127,26 @@ Author: Patrick Oare
 //                     w_i and each old v_i lies on the ten blocks where the last kept coarse
 //                     eigenvectors P u_0, P u_1 are largest, and |<P u_k, w_i>|/|w_i|
 //                     (QHMC-CORR-CLU), once CoarseEig has kept them; no solves; 0: off
+//   CoarseShift       >=0: the force solve's coarse Krylov solves A_c + CoarseShift instead of
+//                     A_c = P^dag A P, with the dense bottom coarsened from A_c + CoarseShift
+//                     (L2 = P_2^dag A_c P_2 + CoarseShift) and the coarse smoother's shift
+//                     taken relative to it.  Only the preconditioner changes: the outer solve
+//                     still converges on A, so the force is unchanged.  Caps the coarse
+//                     correction along a near-zero coarse eigenvalue at about 1/CoarseShift;
+//                     the CoarseEig diagnostics still report the unshifted A_c (RealD; 0: off)
+//   CorrGroups        >1: the basis in that many contiguous groups of n/CorrGroups vectors,
+//                     and each update corrects one group only, in turn (group u mod
+//                     CorrGroups at the u-th update of the trajectory); the other groups stay
+//                     as they are and stay in the span Pi_perp projects against.  Each group
+//                     keeps the gauge field of its own last update, which supplies A_last in
+//                     the source (A(U) - A(U_last)) v and, for the A_0 update, the operator on
+//                     the left and the V-cycle's fine level; the coarse operators are those of
+//                     the last rebuild, as usual.  n/CorrGroups must be a multiple of CorrNrhs.
+//                     Not with CorrOrthonormalize, CorrCompare or DiagCorrCluster; 1: off
+//   CorrCoarseShift   >=0: the same for the update's V-cycle (P^dag A_1 P + CorrCoarseShift),
+//                     set at the update's recoarsen.  Without the recoarsen (the A_0 update)
+//                     the update reuses the force solve's coarsening, so it must equal
+//                     CoarseShift (RealD; 0: off)
 //   CorrKick          >0: v -> v + CorrKick |v| eta/|eta|, eta Gaussian, on every basis vector
 //                     (KickBasis, own RNG, so the MD sources are unchanged), right before the
 //                     update on a kick step, so the update and rebuild see the kicked basis.
@@ -259,6 +279,8 @@ struct QHMCOptional {
   int DiagCoarseEig = 0, DiagCoarseEigRestarts = 40, DiagCoarseEigHarmonic = 0, DiagCoarseEigInverse = 0;
   RealD DiagCoarseEigTol = 1.0e-6;
   int DiagCorrCoarseEig = 0, DiagCorrCluster = 0;
+  RealD CoarseShift = 0.0, CorrCoarseShift = 0.0;
+  int CorrGroups = 1;
   RealD CorrKick = 0.0;
   int CorrKickEvery = 1;
   std::string CorrKickShape = "global";
@@ -296,11 +318,14 @@ inline bool ReadQHMCParams(int argc,char **argv,QHMCParams &P,QHMCOptional &O)
                                                            {"DiagCoarseEigInverse",&O.DiagCoarseEigInverse},
                                                            {"DiagCorrCoarseEig",&O.DiagCorrCoarseEig},
                                                            {"DiagCorrCluster",&O.DiagCorrCluster},
+                                                           {"CorrGroups",&O.CorrGroups},
                                                            {"CorrKickEvery",&O.CorrKickEvery}});
       optional.insert(optional.end(),O.extra.begin(),O.extra.end());
       for(auto &o : optional) if ( RD.push(o.first) ) { RD.pop(); read(RD,o.first,*o.second); }
       if ( RD.push("DiagCoarseEigTol") ) { RD.pop(); read(RD,"DiagCoarseEigTol",O.DiagCoarseEigTol); }
       if ( RD.push("CorrKick") )         { RD.pop(); read(RD,"CorrKick",O.CorrKick); }
+      if ( RD.push("CoarseShift") )      { RD.pop(); read(RD,"CoarseShift",O.CoarseShift); }
+      if ( RD.push("CorrCoarseShift") )  { RD.pop(); read(RD,"CorrCoarseShift",O.CorrCoarseShift); }
       if ( RD.push("CorrKickShape") )    { RD.pop(); read(RD,"CorrKickShape",O.CorrKickShape); }
       // Tags of the original driver that select what these drivers dropped: they must not
       auto CheckString = [&](const std::string &tag,const std::string &want) {
@@ -347,6 +372,9 @@ inline bool ReadQHMCParams(int argc,char **argv,QHMCParams &P,QHMCOptional &O)
   GRID_ASSERT( (O.DiagCorrCoarseEig==0 || O.DiagCorrCoarseEig==1) && (!O.DiagCorrCoarseEig || O.DiagCoarseEig) );
   GRID_ASSERT( (O.DiagCorrCluster==0 || O.DiagCorrCluster==1) && (!O.DiagCorrCluster || O.DiagCoarseEig) );
   GRID_ASSERT( O.DiagCoarseEigRestarts>=1 && O.DiagCoarseEigTol>0.0 && (O.DiagCoarseEigHarmonic==0 || O.DiagCoarseEigHarmonic==1) );
+  GRID_ASSERT( O.CoarseShift>=0.0 && O.CorrCoarseShift>=0.0 );
+  GRID_ASSERT( O.CorrGroups>=1 && NBASIS%(O.CorrGroups*P.CorrNrhs)==0 );
+  GRID_ASSERT( O.CorrGroups==1 || (!O.CorrOrthonormalize && !O.CorrCompare && !O.DiagCorrCluster) );
   if ( O.CorrKickShape.empty() ) O.CorrKickShape = "global";
   GRID_ASSERT( O.CorrKick>=0.0 && O.CorrKickEvery>=1 && (O.CorrKickShape=="global" || O.CorrKickShape=="site") );
   std::cout << GridLogMessage << "QuenchedHMCDriver parameters ("
@@ -360,6 +388,8 @@ inline bool ReadQHMCParams(int argc,char **argv,QHMCParams &P,QHMCOptional &O)
             << " DiagCoarseEigRestarts " << O.DiagCoarseEigRestarts << " DiagCoarseEigTol " << O.DiagCoarseEigTol
             << " DiagCoarseEigHarmonic " << O.DiagCoarseEigHarmonic << " DiagCoarseEigInverse " << O.DiagCoarseEigInverse
             << " DiagCorrCoarseEig " << O.DiagCorrCoarseEig << " DiagCorrCluster " << O.DiagCorrCluster
+            << " CoarseShift " << O.CoarseShift << " CorrCoarseShift " << O.CorrCoarseShift
+            << " CorrGroups " << O.CorrGroups
             << " CorrKick " << O.CorrKick << " CorrKickEvery " << O.CorrKickEvery << " CorrKickShape " << O.CorrKickShape;
   for(auto &o : O.extra) std::cout << " " << o.first << " " << *o.second;
   std::cout << std::endl;
@@ -419,7 +449,8 @@ public:
   RealD t_compare    = 0.0;   // a driver's extra time inside the update (us), kept out of update_seconds
   std::string corr_tag = "";  // appended to the update's log tags
   int consecutive_caps = 0;   // KillAfterCaps: force solves in a row that hit the outer cap
-  int updates_in_traj  = 0;   // CorrKickEvery: updates so far in this trajectory
+  int updates_in_traj  = 0;   // CorrKickEvery, CorrGroups: updates so far in this trajectory
+  std::vector<LatticeGaugeField> UlastGroup;   // CorrGroups > 1: each group's field at its last update
   // The raw basis the update, kick and diagnostics act on: the coarsening's rawNull, or a
   // driver's own larger raw set from which PreRebuild forms rawNull (the A_1 driver's
   // block SVD cut).  PostSubspace runs once after the basis is loaded or generated;
@@ -517,18 +548,19 @@ public:
   }
 
   // The last-update operators follow U, in both precisions
-  void ImportLast(void)
+  void ImportLast(void) { ImportLast(Umu); }
+  void ImportLast(const LatticeGaugeField &U)
   {
-    DdwfLast.ImportGauge(Umu);
-    DpvLast.ImportGauge(Umu);
-    precisionChange(UmuLastF,Umu);
+    DdwfLast.ImportGauge(U);
+    DpvLast.ImportGauge(U);
+    precisionChange(UmuLastF,U);
     DdwfLastF.ImportGauge(UmuLastF);
     DpvLastF.ImportGauge(UmuLastF);
   }
 
   void RunSolve(int nr)
   {
-    Solver_t Solver(Ddwf,Dpv,DdwfF,DpvF,Coarsening,P.MultiGrid,nr);
+    Solver_t Solver(Ddwf,Dpv,DdwfF,DpvF,Coarsening,P.MultiGrid,nr,O.CoarseShift);
     std::vector<LatticeFermionD> src(nr,FGrid), sol(nr,FGrid);
     for(int r=0;r<nr;r++){ gaussian(RNG5,src[r]); sol[r]=Zero(); }
     Solver.Solve(src,sol);
@@ -545,10 +577,11 @@ public:
     return t;
   }
 
-  void Rebuild(void)
+  // shift: the coarse shift the next solver on this coarsening will use (CoarseShift, CorrCoarseShift)
+  void Rebuild(RealD shift)
   {
     if ( PreRebuild ) PreRebuild();
-    Coarsening.Coarsen(PVdagM);
+    Coarsening.Coarsen(PVdagM,0,shift);
     Coarsening.BuildDenseBottom();
   }
 
@@ -600,7 +633,7 @@ public:
 
     RealD t_coarsen = -usecond();
     if ( PreRebuild ) PreRebuild();
-    Coarsening.Coarsen(PVdagM);
+    Coarsening.Coarsen(PVdagM,0,O.CoarseShift);
     t_coarsen = (t_coarsen+usecond())/1.0e6;
     RealD t_dense = -usecond();
     Coarsening.BuildDenseBottom();
@@ -614,7 +647,7 @@ public:
     RunSolve(P.Nrhs);
     if ( P.SolveSingleRHS && P.Nrhs != 1 ) RunSolve(1);
     if ( O.DiagCoarseEigInverse ) {
-      Solver_t Solver(Ddwf,Dpv,DdwfF,DpvF,Coarsening,P.MultiGrid,P.Nrhs);
+      Solver_t Solver(Ddwf,Dpv,DdwfF,DpvF,Coarsening,P.MultiGrid,P.Nrhs,O.CoarseShift);
       CoarseEigInverse(Solver,0,0);
     }
   }
@@ -632,11 +665,22 @@ public:
   {
     std::vector<LatticeFermionD> &V = *Basis;
     const int n = V.size();
+    // CorrGroups: this update corrects the vectors [g0,g1) of group g only, from the field
+    // of that group's own last update (SolveAtU counts the update before calling it)
+    const int ng = n/O.CorrGroups;
+    const int g  = (updates_in_traj-1)%O.CorrGroups;
+    const int g0 = g*ng, g1 = g0+ng;
+    if ( O.CorrGroups>1 ) {
+      if ( (int)UlastGroup.size()!=O.CorrGroups ) UlastGroup.assign(O.CorrGroups,Umu);   // not reset yet: as at the start
+      ImportLast(UlastGroup[g]);
+      std::cout << GridLogMessage << "QHMC-CORR-GROUP" << corr_tag << " traj " << traj << " step " << step
+                << " group " << g << " first " << g0 << " last " << g1-1 << std::endl;
+    }
     LinearOperatorBase<LatticeFermionD> &Acorr = old ? (LinearOperatorBase<LatticeFermionD> &)CountedPVdagMLast
                                                      : (LinearOperatorBase<LatticeFermionD> &)CountedPVdagM;
     if ( recoarsen ) {
       RealD t_rc = -usecond();
-      Rebuild();
+      Rebuild(O.CorrCoarseShift);
       t_rc = (t_rc+usecond())/1.0e6;
       std::cout << GridLogMessage << "QHMC-CORR-RECOARSEN" << corr_tag << " traj " << traj << " step " << step << " seconds " << t_rc << std::endl;
       // DiagCorrCoarseEig: the spectrum of P^dag A_1 P on the old basis, the V-cycle's coarse
@@ -649,9 +693,15 @@ public:
     }
     auto MGcorr = P.MultiGrid;                                   // CorrFineNstep: a deeper smoother for the update only
     if ( O.CorrFineNstep ) MGcorr.FineSmoother.Nstep = O.CorrFineNstep;
+    if ( !recoarsen && O.CorrCoarseShift != O.CoarseShift ) {   // the force solve's coarsening is reused
+      std::cout << GridLogError << "CorrCoarseShift " << O.CorrCoarseShift << " != CoarseShift " << O.CoarseShift
+                << ": needs the update's recoarsen (the A_1 update)" << std::endl;
+      GRID_ASSERT(0);
+    }
+    const RealD corr_shift = recoarsen ? O.CorrCoarseShift : O.CoarseShift;
     std::unique_ptr<Solver_t> Solver;
-    if ( old ) Solver.reset(new Solver_t(DdwfLast,DpvLast,DdwfLastF,DpvLastF,Coarsening,MGcorr,P.CorrNrhs));
-    else       Solver.reset(new Solver_t(Ddwf,Dpv,DdwfF,DpvF,Coarsening,MGcorr,P.CorrNrhs));
+    if ( old ) Solver.reset(new Solver_t(DdwfLast,DpvLast,DdwfLastF,DpvLastF,Coarsening,MGcorr,P.CorrNrhs,corr_shift));
+    else       Solver.reset(new Solver_t(Ddwf,Dpv,DdwfF,DpvF,Coarsening,MGcorr,P.CorrNrhs,corr_shift));
     RealD mem_solver = FreeDeviceMB();
     RealD t_rhs = 0.0, t_M = 0.0, t_A = 0.0, t_QM = 0.0, t_QA = 0.0, t_gcr = 0.0;   // QHMC-UPDATE-TIME
 
@@ -681,8 +731,8 @@ public:
     std::vector<LatticeFermionD> rhs(P.CorrNrhs,FGrid), w(P.CorrNrhs,FGrid), vold(P.CorrNrhs,FGrid);
     LatticeFermionD Aold(FGrid);
     RealD steps = 0.0;
-    std::vector<RealD> resid(n);
-    std::vector<RealD> outside(n);   // |(1-PP^dag) w| / |w|, P the blocked basis of the last rebuild
+    std::vector<RealD> resid(ng);
+    std::vector<RealD> outside(ng);  // |(1-PP^dag) w| / |w|, P the blocked basis of the last rebuild; this group's vectors
     RealD rsum = 0.0, bsum = 0.0;
     t_corr_resid = 0.0;
     // x -> Q_b x = x - P P^dag x for one batch, with scratch the same size (overwritten)
@@ -697,7 +747,7 @@ public:
     const bool clu = Diag.CorrClusterOn();   // DiagCorrCluster
     RealD t_clu = 0.0;
     if ( clu ) Diag.CorrClusterBegin(n);
-    for(int b0=0;b0<n;b0+=P.CorrNrhs){
+    for(int b0=g0;b0<g1;b0+=P.CorrNrhs){
       t_gram -= usecond();
       SpanProjector<LatticeFermionD> Q(V,GramV);
       GRID_ASSERT( Q.Ok() );
@@ -755,7 +805,7 @@ public:
         t_batch += t_end/1.0e6;
       }
       t_gcr += t_batch;
-      steps += batch_steps*P.CorrNrhs/n;
+      steps += batch_steps*P.CorrNrhs/ng;
       // The true residual of each correction solve, |Q dA v - Q A Q w| / |Q dA v|
       t_corr_resid -= usecond();
       RealD rbatch = 0.0, bbatch = 0.0;
@@ -765,7 +815,7 @@ public:
           QAQcheck.Op(w[r],Aold);
           Aold = rhs[r] - Aold;
           RealD rr = norm2(Aold), bb = norm2(rhs[r]);
-          resid[b0+r] = std::sqrt(rr/bb);
+          resid[b0-g0+r] = std::sqrt(rr/bb);
           rbatch += rr; bbatch += bb;
         }
       }
@@ -775,7 +825,7 @@ public:
         std::vector<RealD> loc, glob;
         BasisRepresentation<LatticeFermionD,typename Coarsening_t::CoarseVector>(Coarsening.MrhsProjectorL1,Q,FGrid,CGrids.Coarse5d,
                                                                                   w,P.CorrNrhs,loc,glob);
-        for(int r=0;r<P.CorrNrhs;r++) outside[b0+r] = loc[r];
+        for(int r=0;r<P.CorrNrhs;r++) outside[b0-g0+r] = loc[r];
       }
       // CorrCompare: kappa = |Q dA w| / |Q dA v| over the batch, the size of the term dA w the
       // first-order update drops, relative to the term it keeps.  Not counted
@@ -811,7 +861,7 @@ public:
         V[b0+r] = vold[r] - w[r];
         V[b0+r] = V[b0+r]*std::pow(norm2(V[b0+r]),-0.5);
       }
-      if ( b0+P.CorrNrhs < n ) {   // the next batch's Q: the columns of the vectors just changed
+      if ( b0+P.CorrNrhs < g1 ) {  // the next batch's Q: the columns of the vectors just changed
         t_gram -= usecond();
         for(int r=0;r<P.CorrNrhs;r++) GramColumn(b0+r);
         t_gram += usecond();
@@ -846,6 +896,7 @@ public:
       Diag.CorrClusterReport(traj,step,corr_tag,t_clu/1.0e6);
       t_compare += t_clu;
     }
+    if ( O.CorrGroups>1 ) UlastGroup[g] = Umu;   // this group is now current at U
     std::cout << GridLogMessage << "QHMC-UPDATE-RESID" << corr_tag << " traj " << traj << " step " << step << " iterations " << steps
               << " resid " << std::sqrt(rsum/bsum) << " max " << *std::max_element(resid.begin(),resid.end())
               << " list " << BasisList(resid) << BasisStat("outside",outside)
@@ -908,7 +959,7 @@ public:
     RealD mem_update = FreeDeviceMB();
 
     RealD t_rebuild = -usecond();
-    Rebuild();
+    Rebuild(O.CoarseShift);
     t_rebuild = (t_rebuild+usecond())/1.0e6;
     Coarsening.CertifyCoarsening(PVdagM);
     if ( O.DiagCoarseEig && Diag.DiagStep(step) ) Diag.CoarseEig(traj,step);
@@ -941,7 +992,7 @@ public:
     RealD t_solve = 0.0;
     if ( mgsolve || cr ) {
       t_solve = -usecond();
-      Solver_t Solver(Ddwf,Dpv,DdwfF,DpvF,Coarsening,P.MultiGrid,P.Nrhs);
+      Solver_t Solver(Ddwf,Dpv,DdwfF,DpvF,Coarsening,P.MultiGrid,P.Nrhs,O.CoarseShift);
       if ( cr ) {
         RealD t_cr = Diag.CompatibleRelaxation(traj,step,Solver.SmootherGCR);
         t_solve -= t_cr*1.0e6;
@@ -1022,6 +1073,7 @@ public:
         std::vector<LatticeFermionD> Vstart;
         if ( P.Ntraj>1 ) Vstart = (*Basis);
         updates_in_traj = 0;
+        if ( O.CorrGroups>1 ) UlastGroup.assign(O.CorrGroups,Umu);   // every group current at the start
         ImportLast();
         if ( solves ) for(int r=0;r<P.Nrhs;r++) gaussian(RNG5,mdsrc[r]);
         RealD t_traj = -usecond();
