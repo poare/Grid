@@ -238,6 +238,7 @@ int main (int argc, char ** argv)
   GRID_ASSERT(muMin > 0.0);                 // --mu-min is required
   GRID_ASSERT(fracStep > 0.0);
   GRID_ASSERT(Nstop <= Nk && Nk < Nm);
+  GRID_ASSERT(chebyOrder == 0 || chebyOrder >= 2);   // Chebyshev::Init exits for order < 2
   int NTheta = 1 + (int)std::floor( (fracEnd - fracStart)/fracStep + 0.5 );
   RealD fracLast = fracStart + (NTheta-1)*fracStep;
   GRID_ASSERT(fracStart >= 0.0 && fracLast < 1.0);   // PV^dag PV - theta must stay positive definite
@@ -327,7 +328,8 @@ int main (int argc, char ** argv)
     Polynomial<FermionField> Shift(Coeffs);
     FunctionHermOp<FermionField> OpShift(Shift, HS2);
     RealD hi = (chebyHi > 0.0) ? chebyHi : sigma;
-    Chebyshev<FermionField> Cheby(chebyLo, hi, (chebyOrder > 0) ? chebyOrder : 1);
+    // Chebyshev::Init exits for order < 2; the unused placeholder gets order 2
+    Chebyshev<FermionField> Cheby(chebyLo, hi, (chebyOrder > 0) ? chebyOrder : 2);
     FunctionHermOp<FermionField> OpCheby(Cheby, HS2);
     LinearFunction<FermionField> &PolyOp = (chebyOrder > 0) ? (LinearFunction<FermionField> &)OpCheby
                                                             : (LinearFunction<FermionField> &)OpShift;
