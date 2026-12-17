@@ -107,6 +107,23 @@ Author: Patrick Oare
 // QHMC-DIAG-TEST) and x_i stays on the cluster (w_clu near w_top10).  No such mode:
 // rnorm stalls near the basis level and x_i spreads out (w_clu and ovl fall, pr_blk
 // rises).  Inverse iteration on a non-normal A can move non-monotonically for a few steps.
+// QHMC-COARSE-EIG-UPD and QHMC-COARSE-EIG-LOC-UPD (DiagCorrCoarseEig 1): the same, for the
+// coarse operator the A_1 update's V-cycle uses, P^dag A_1 P on the basis before the
+// update (after QHMC-CORR-RECOARSEN), on a DiagEvery step.  Set against QHMC-COARSE-EIG
+// of the same step (P'^dag A_1 P', after the update): if the update's operator reaches
+// a small eigenvalue first, its coarse correction can push P u into every w.
+// QHMC-CORR-CLU (DiagCorrCluster 1): where each update correction w_i (as added,
+// v_i -> (v_i - w_i)/|v_i - w_i|) and each basis vector v_i before it sit, relative
+// to the first two coarse eigenvectors CoarseEig kept last (src: COARSE-EIG or
+// COARSE-EIG-UPD, and its step).  For eigenvector k = 0, 1 and every i:
+//   w_clu<k>   ||w_i||^2 on the ten blocks where P u_k is largest, over ||w_i||^2
+//   v_clu<k>   the same for v_i
+//   w_cos<k>   |<P u_k, w_i>|/(||P u_k|| ||w_i||)
+// as lists over i and means; base is the w_clu of a vector spread evenly, 10/blocks.
+// Every w_i with w_clu well above v_clu and above base, and w_cos large and similar
+// across i: the update pushes all vectors along the same local profile (P u) on the
+// clusters.  w_clu near v_clu: it does not single the clusters out.  No solves; two
+// block norms and two inner products per vector, kept out of update_seconds.
 // The Krylov-Schur run uses Nk = 3 DiagCoarseEig, Nm = 6 DiagCoarseEig, at most
 // DiagCoarseEigRestarts restarts and tolerance DiagCoarseEigTol relative to the largest
 // eigenvalue; with DiagCoarseEigHarmonic 1, harmonic Ritz values with shift 0 and the
@@ -124,6 +141,7 @@ struct QHMCDiagSettings {
   int DiagBlockGram = 0, DiagBlockNul = 0, DiagCR = 0, DiagCRVectors = 2;
   int DiagCoarseEig = 0, DiagCoarseEigRestarts = 40, DiagCoarseEigHarmonic = 0, DiagCoarseEigInverse = 0;
   RealD DiagCoarseEigTol = 1.0e-6;
+  int DiagCorrCluster = 0;
 };
 
 template<class Coarsening_t,class Op_t>
@@ -151,6 +169,9 @@ public:
   std::vector<LatticeFermionD> *Basis;          // the basis diagnosed: the coarsening's raw basis, or a driver's own raw set
   std::vector<LatticeFermionD> CoarseLow;          // P u/||P u|| of the first two coarse eigenvectors (DiagCoarseEigInverse)
   std::vector<std::vector<int64_t> > CoarseLowTop; // their ten largest blocks
+  std::string CoarseLowTag = "";                   // the CoarseEig call that kept them (QHMC-CORR-CLU src)
+  int CoarseLowStep = -1;
+  std::vector<std::vector<RealD> > CluW, CluV, CluCos;  // QHMC-CORR-CLU, [k][i]
 
   QHMCDiagnostics(const QHMCDiagSettings &s,Coarsening_t &C,Op_t &A,GridCartesian *fgrid,MGCoarseGrids &cgrids,MGFineGridsF &fgridsf)
     : S(s), Coarsening(C), PVdagM(A), FGrid(fgrid), CGrids(cgrids), FGridsF(fgridsf), RNGtest(fgrid), RNGcr(fgrid),
@@ -172,7 +193,8 @@ public:
     DiagGW = BasisCrossGram(*Basis,*Basis);
   }
 
-  void CoarseEig(int traj,int step)
+  // tag is appended to the log tags: "" after a rebuild, "-UPD" for the A_1 update's V-cycle
+  void CoarseEig(int traj,int step,const std::string &tag = "")
   {
     RealD t_ce = -usecond();
     const int nev = S.DiagCoarseEig, nk = 3*S.DiagCoarseEig, nm = 6*S.DiagCoarseEig, restarts = S.DiagCoarseEigRestarts;
@@ -210,7 +232,8 @@ public:
     LatticeComplexD ipb(BlockGrid);
     std::vector<ComplexD> locb;
     std::vector<RealD> wloc, w;
-    CoarseLow.clear(); CoarseLowTop.clear();
+    const bool keep = S.DiagCoarseEigInverse || S.DiagCorrCluster;
+    if ( keep ) { CoarseLow.clear(); CoarseLowTop.clear(); CoarseLowTag = "COARSE-EIG"+tag; CoarseLowStep = step; }
     for(int k=0;k<n;k++){
       u = U[k];
       u = u*(1.0/std::sqrt(norm2(u)));
@@ -246,7 +269,7 @@ public:
         for(int i=0;i<100;i++) wl100 += w[byl[i]];
         std::ostringstream loc;
         loc.precision(4);
-        loc << "QHMC-COARSE-EIG-LOC traj " << traj << " step " << step << " vec " << k
+        loc << "QHMC-COARSE-EIG-LOC" << tag << " traj " << traj << " step " << step << " vec " << k
             << " w_top10 " << w10 << " w_lmin10 " << wl10 << " w_lmin100 " << wl100 << " top ";
         Coordinate c(BlockGrid->Nd());
         for(int i=0;i<10;i++){
@@ -256,14 +279,14 @@ public:
           loc << ":" << w[top[i]] << ":" << lmin[top[i]] << ":" << lrank[top[i]];
         }
         std::cout << GridLogMessage << loc.str() << std::endl;
-        if ( S.DiagCoarseEigInverse ) {
+        if ( keep ) {
           CoarseLow.push_back(Pu[0]*(1.0/std::sqrt(norm2(Pu[0]))));
           CoarseLowTop.push_back(std::vector<int64_t>(top.begin(),top.begin()+10));
         }
       }
     }
     t_ce = (t_ce+usecond())/1.0e6;
-    std::cout << GridLogMessage << "QHMC-COARSE-EIG traj " << traj << " step " << step << " nev " << n
+    std::cout << GridLogMessage << "QHMC-COARSE-EIG" << tag << " traj " << traj << " step " << step << " nev " << n
               << " seconds " << t_ce << " nconv " << nconv << " ritz_est " << BasisList(ritz)
               << " lam_re " << BasisList(lre) << " lam_im " << BasisList(lim) << " resid " << BasisList(res)
               << " cc " << BasisList(ccf) << " pr " << BasisList(pr) << " rnorm " << BasisList(rn) << std::endl;
@@ -335,6 +358,61 @@ public:
     std::cout << GridLogMessage << "QHMC-COARSE-EIG-INV traj " << traj << " step " << step
               << " seconds " << t_inv << std::endl;
     return t_inv;
+  }
+
+  // The fraction of ||x||^2 on each block, gathered over the whole lattice
+  void BlockWeights(LatticeFermionD &x,std::vector<RealD> &w)
+  {
+    LatticeComplexD ipb(BlockGrid);
+    std::vector<ComplexD> locb;
+    std::vector<RealD> wloc;
+    blockInnerProductD(ipb,x,x);                         // ||x||_b^2
+    BasisBlockLocal(ipb,locb);
+    wloc.resize(locb.size());
+    for(size_t b=0;b<locb.size();b++) wloc[b] = real(locb[b]);
+    BasisBlockGather(BlockGrid,wloc,w);
+    RealD tot = 0.0;
+    for(auto y : w) tot += y;
+    for(auto &y : w) y /= tot;
+  }
+
+  // QHMC-CORR-CLU: Begin before the update's batches, Vector for each final w_i with the
+  // v_i it corrects, Report after
+  bool CorrClusterOn(void) const { return S.DiagCorrCluster && !CoarseLow.empty(); }
+  void CorrClusterBegin(int n)
+  {
+    const int nk = CoarseLow.size();
+    CluW.assign(nk,std::vector<RealD>(n,0.0));
+    CluV = CluW; CluCos = CluW;
+  }
+  void CorrClusterVector(int i,LatticeFermionD &w,LatticeFermionD &v)
+  {
+    std::vector<RealD> bw, bv;
+    BlockWeights(w,bw);
+    BlockWeights(v,bv);
+    const RealD wn = std::sqrt(norm2(w));
+    for(int k=0;k<(int)CoarseLow.size();k++){
+      RealD sw = 0.0, sv = 0.0;
+      for(auto b : CoarseLowTop[k]){ sw += bw[b]; sv += bv[b]; }
+      CluW[k][i] = sw; CluV[k][i] = sv;
+      CluCos[k][i] = abs(innerProduct(CoarseLow[k],w))/wn;   // CoarseLow[k] is unit norm
+    }
+  }
+  void CorrClusterReport(int traj,int step,const std::string &tag,RealD seconds)
+  {
+    auto mean = [](const std::vector<RealD> &x){ RealD m = 0.0; for(auto y : x) m += y/x.size(); return m; };
+    std::ostringstream line;
+    line.precision(5);
+    line << "QHMC-CORR-CLU" << tag << " traj " << traj << " step " << step << " src " << CoarseLowTag
+         << " src_step " << CoarseLowStep << " base " << 10.0/BlockGrid->gSites();
+    for(int k=0;k<(int)CluW.size();k++)
+      line << " w_clu" << k << "_mean " << mean(CluW[k]) << " v_clu" << k << "_mean " << mean(CluV[k])
+           << " w_cos" << k << "_mean " << mean(CluCos[k]);
+    line << " seconds " << seconds;
+    for(int k=0;k<(int)CluW.size();k++)
+      line << " w_clu" << k << " " << BasisList(CluW[k]) << " v_clu" << k << " " << BasisList(CluV[k])
+           << " w_cos" << k << " " << BasisList(CluCos[k]);
+    std::cout << GridLogMessage << line.str() << std::endl;
   }
 
   // Principal cosines as mean sin^2, smallest cosine, and counts above 0.99 and 0.9

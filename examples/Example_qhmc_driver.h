@@ -118,6 +118,15 @@ Author: Patrick Oare
 //   DiagCoarseEigInverse  DiagCoarseEig: >0 that many fine inverse-iteration steps from P u of
 //                     the two lowest coarse eigenvectors, with the MG solver, on each DiagEvery
 //                     step with an MG solve (QHMC-COARSE-EIG-INV); 0: off
+//   DiagCorrCoarseEig DiagCoarseEig: 1 also runs the coarse eigensolve on the A_1 update's
+//                     V-cycle operator, P^dag A_1 P on the old basis, right after
+//                     QHMC-CORR-RECOARSEN on a DiagEvery step (QHMC-COARSE-EIG-UPD, -LOC-UPD).
+//                     Only with the recoarsen (the A_1 update); about one more coarse
+//                     eigensolve per DiagEvery step, kept out of update_seconds; 0: off
+//   DiagCorrCluster   DiagCoarseEig: 1 logs, after each update, how much of each correction
+//                     w_i and each old v_i lies on the ten blocks where the last kept coarse
+//                     eigenvectors P u_0, P u_1 are largest, and |<P u_k, w_i>|/|w_i|
+//                     (QHMC-CORR-CLU), once CoarseEig has kept them; no solves; 0: off
 //   CorrKick          >0: v -> v + CorrKick |v| eta/|eta|, eta Gaussian, on every basis vector
 //                     (KickBasis, own RNG, so the MD sources are unchanged), right before the
 //                     update on a kick step, so the update and rebuild see the kicked basis.
@@ -249,6 +258,7 @@ struct QHMCOptional {
   int CorrFineNstep = 0, CorrOrthonormalize = 0, CorrCompare = 0;
   int DiagCoarseEig = 0, DiagCoarseEigRestarts = 40, DiagCoarseEigHarmonic = 0, DiagCoarseEigInverse = 0;
   RealD DiagCoarseEigTol = 1.0e-6;
+  int DiagCorrCoarseEig = 0, DiagCorrCluster = 0;
   RealD CorrKick = 0.0;
   int CorrKickEvery = 1;
   std::string CorrKickShape = "global";
@@ -284,6 +294,8 @@ inline bool ReadQHMCParams(int argc,char **argv,QHMCParams &P,QHMCOptional &O)
                                                            {"DiagCoarseEigRestarts",&O.DiagCoarseEigRestarts},
                                                            {"DiagCoarseEigHarmonic",&O.DiagCoarseEigHarmonic},
                                                            {"DiagCoarseEigInverse",&O.DiagCoarseEigInverse},
+                                                           {"DiagCorrCoarseEig",&O.DiagCorrCoarseEig},
+                                                           {"DiagCorrCluster",&O.DiagCorrCluster},
                                                            {"CorrKickEvery",&O.CorrKickEvery}});
       optional.insert(optional.end(),O.extra.begin(),O.extra.end());
       for(auto &o : optional) if ( RD.push(o.first) ) { RD.pop(); read(RD,o.first,*o.second); }
@@ -332,6 +344,8 @@ inline bool ReadQHMCParams(int argc,char **argv,QHMCParams &P,QHMCOptional &O)
   GRID_ASSERT( O.CorrOrthonormalize>=0 && O.CorrOrthonormalize<=1 );
   GRID_ASSERT( O.DiagCoarseEig>=0 && (!O.DiagCoarseEig || P.DiagEvery) );
   GRID_ASSERT( O.DiagCoarseEigInverse>=0 && (!O.DiagCoarseEigInverse || O.DiagCoarseEig) );
+  GRID_ASSERT( (O.DiagCorrCoarseEig==0 || O.DiagCorrCoarseEig==1) && (!O.DiagCorrCoarseEig || O.DiagCoarseEig) );
+  GRID_ASSERT( (O.DiagCorrCluster==0 || O.DiagCorrCluster==1) && (!O.DiagCorrCluster || O.DiagCoarseEig) );
   GRID_ASSERT( O.DiagCoarseEigRestarts>=1 && O.DiagCoarseEigTol>0.0 && (O.DiagCoarseEigHarmonic==0 || O.DiagCoarseEigHarmonic==1) );
   if ( O.CorrKickShape.empty() ) O.CorrKickShape = "global";
   GRID_ASSERT( O.CorrKick>=0.0 && O.CorrKickEvery>=1 && (O.CorrKickShape=="global" || O.CorrKickShape=="site") );
@@ -345,6 +359,7 @@ inline bool ReadQHMCParams(int argc,char **argv,QHMCParams &P,QHMCOptional &O)
             << " DiagCoarseEig " << O.DiagCoarseEig
             << " DiagCoarseEigRestarts " << O.DiagCoarseEigRestarts << " DiagCoarseEigTol " << O.DiagCoarseEigTol
             << " DiagCoarseEigHarmonic " << O.DiagCoarseEigHarmonic << " DiagCoarseEigInverse " << O.DiagCoarseEigInverse
+            << " DiagCorrCoarseEig " << O.DiagCorrCoarseEig << " DiagCorrCluster " << O.DiagCorrCluster
             << " CorrKick " << O.CorrKick << " CorrKickEvery " << O.CorrKickEvery << " CorrKickShape " << O.CorrKickShape;
   for(auto &o : O.extra) std::cout << " " << o.first << " " << *o.second;
   std::cout << std::endl;
@@ -443,6 +458,7 @@ public:
     s.DiagCoarseEig = O.DiagCoarseEig; s.DiagCoarseEigRestarts = O.DiagCoarseEigRestarts;
     s.DiagCoarseEigHarmonic = O.DiagCoarseEigHarmonic; s.DiagCoarseEigTol = O.DiagCoarseEigTol;
     s.DiagCoarseEigInverse = O.DiagCoarseEigInverse;
+    s.DiagCorrCluster = O.DiagCorrCluster;
     return s;
   }
 
@@ -623,6 +639,13 @@ public:
       Rebuild();
       t_rc = (t_rc+usecond())/1.0e6;
       std::cout << GridLogMessage << "QHMC-CORR-RECOARSEN" << corr_tag << " traj " << traj << " step " << step << " seconds " << t_rc << std::endl;
+      // DiagCorrCoarseEig: the spectrum of P^dag A_1 P on the old basis, the V-cycle's coarse
+      // operator.  Before the Solver is built, whose SetNrhs restores CorrNrhs
+      if ( O.DiagCorrCoarseEig && Diag.DiagStep(step) ) {
+        t_compare -= usecond();
+        Diag.CoarseEig(traj,step,"-UPD");
+        t_compare += usecond();
+      }
     }
     auto MGcorr = P.MultiGrid;                                   // CorrFineNstep: a deeper smoother for the update only
     if ( O.CorrFineNstep ) MGcorr.FineSmoother.Nstep = O.CorrFineNstep;
@@ -671,6 +694,9 @@ public:
       Coarsening.MrhsProjectorL1.ReleaseScratch();
     };
     RealD t_qb = 0.0;
+    const bool clu = Diag.CorrClusterOn();   // DiagCorrCluster
+    RealD t_clu = 0.0;
+    if ( clu ) Diag.CorrClusterBegin(n);
     for(int b0=0;b0<n;b0+=P.CorrNrhs){
       t_gram -= usecond();
       SpanProjector<LatticeFermionD> Q(V,GramV);
@@ -774,6 +800,11 @@ public:
         BlockComplement(w,rhs);
         t_qb += usecond();
       }
+      if ( clu ) {   // w as it is added, v before it; kept out of update_seconds
+        t_clu -= usecond();
+        for(int r=0;r<P.CorrNrhs;r++) Diag.CorrClusterVector(b0+r,w[r],vold[r]);
+        t_clu += usecond();
+      }
       RealD wratio = 0.0;
       for(int r=0;r<P.CorrNrhs;r++){
         wratio += std::sqrt(norm2(w[r])/norm2(vold[r]))/P.CorrNrhs;
@@ -810,6 +841,10 @@ public:
       t_ortho += usecond();
       std::cout << GridLogMessage << "QHMC-ORTHO traj " << traj << " step " << step << " gram_cond " << gmax/gmin
                 << " gram_min " << gmin << " gram_max " << gmax << " seconds " << t_ortho/1.0e6 << std::endl;
+    }
+    if ( clu ) {
+      Diag.CorrClusterReport(traj,step,corr_tag,t_clu/1.0e6);
+      t_compare += t_clu;
     }
     std::cout << GridLogMessage << "QHMC-UPDATE-RESID" << corr_tag << " traj " << traj << " step " << step << " iterations " << steps
               << " resid " << std::sqrt(rsum/bsum) << " max " << *std::max_element(resid.begin(),resid.end())
