@@ -124,6 +124,29 @@ Author: Patrick Oare
 // across i: the update pushes all vectors along the same local profile (P u) on the
 // clusters.  w_clu near v_clu: it does not single the clusters out.  No solves; two
 // block norms and two inner products per vector, kept out of update_seconds.
+// QHMC-RSPLIT (DiagResidSplit 1): where the basis residuals r_i = A v_i lie, on every
+// DiagEvery step after the rebuild.  P is the block-orthonormal prolongator of the current
+// coarsening and Pi_V the orthogonal projector onto span(V); span(V) lies inside range(P),
+// so r_i splits into three orthogonal parts, whose shares of ||r_i||^2 are
+//   fspan      ||Pi_V r_i||^2                 inside span(V)
+//   fblk       ||(P P^dag - Pi_V) r_i||^2     inside range(P), outside span(V)
+//   fout       ||(1 - P P^dag) r_i||^2        outside range(P), left to the smoother
+// with fspan + fblk + fout = 1.  P^dag r_i = A_c P^dag v_i is the coarse residual of v_i's own
+// coarse vector, so fspan + fblk is the part of r_i the coarse operator sees.  The update
+// controls A_c only along the n coarse vectors P^dag v_i; a localized coarse eigenvector is
+// mostly outside their span.  With e_i = (P P^dag - Pi_V) r_i, per block b:
+//   rblk_b     sum_i ||e_i||_b^2 / sum_i ||r_i||_b^2, the blocked-complement share there
+//   we_b       sum_i ||e_i||_b^2 / sum_i ||e_i||^2, where e lives
+// reported as rblk quantiles over blocks, e_top10 (the we of its own ten largest blocks),
+// the ten largest rblk_b and we_b with their block coordinates, and, once CoarseEig has kept
+// the first two coarse eigenvectors (any DiagCoarseEig step), e_clu<k>, the we on the ten
+// blocks where P u_k is largest, and rblk_clu<k>, the mean rblk_b over them (src as on
+// QHMC-CORR-CLU; base 10/blocks).  e_clu and rblk_clu rising on the cluster a step before
+// lambda_min falls: the coarse-visible residual the update leaves piles up there.  fblk flat
+// while fout carries the growth of rnorm: the residual growth is the smoother's, and the
+// coarse failure comes from how the block pieces of V rotate, not from what is left in
+// range(P).  Only for the coarsening's own raw basis (no CutExtra), where span(V) is inside
+// range(P).  n applications of A, n span projections and 2n block norms; no solves.
 // The Krylov-Schur run uses Nk = 3 DiagCoarseEig, Nm = 6 DiagCoarseEig, at most
 // DiagCoarseEigRestarts restarts and tolerance DiagCoarseEigTol relative to the largest
 // eigenvalue; with DiagCoarseEigHarmonic 1, harmonic Ritz values with shift 0 and the
@@ -142,6 +165,7 @@ struct QHMCDiagSettings {
   int DiagCoarseEig = 0, DiagCoarseEigRestarts = 40, DiagCoarseEigHarmonic = 0, DiagCoarseEigInverse = 0;
   RealD DiagCoarseEigTol = 1.0e-6;
   int DiagCorrCluster = 0;
+  int DiagResidSplit = 0;
 };
 
 template<class Coarsening_t,class Op_t>
@@ -232,7 +256,7 @@ public:
     LatticeComplexD ipb(BlockGrid);
     std::vector<ComplexD> locb;
     std::vector<RealD> wloc, w;
-    const bool keep = S.DiagCoarseEigInverse || S.DiagCorrCluster;
+    const bool keep = S.DiagCoarseEigInverse || S.DiagCorrCluster || S.DiagResidSplit;
     if ( keep ) { CoarseLow.clear(); CoarseLowTop.clear(); CoarseLowTag = "COARSE-EIG"+tag; CoarseLowStep = step; }
     for(int k=0;k<n;k++){
       u = U[k];
@@ -413,6 +437,82 @@ public:
       line << " w_clu" << k << " " << BasisList(CluW[k]) << " v_clu" << k << " " << BasisList(CluV[k])
            << " w_cos" << k << " " << BasisList(CluCos[k]);
     std::cout << GridLogMessage << line.str() << std::endl;
+  }
+
+  // QHMC-RSPLIT and -LIST (DiagResidSplit): the split of r_i = A v_i into span(V), range(P)
+  // outside span(V), and the rest, and where the middle part sits.  Q projects off span(V).
+  void ResidSplit(int traj,int step,SpanProjector<LatticeFermionD> &Q)
+  {
+    if ( Basis != &Coarsening.rawNull ) {
+      std::cout << GridLogMessage << "QHMC-RSPLIT traj " << traj << " step " << step
+                << " skipped: the basis is not the coarsening's raw basis" << std::endl;
+      return;
+    }
+    RealD t_rs = -usecond();
+    std::vector<LatticeFermionD> &V = *Basis;
+    const int n = V.size();
+    const int nloc = BlockGrid->lSites();
+    std::vector<RealD> fspan(n), fblk(n), fout(n);
+    std::vector<RealD> eloc(nloc,0.0), rloc(nloc,0.0);   // sum_i ||e_i||_b^2, sum_i ||r_i||_b^2 on the local blocks
+    LatticeComplexD ib(BlockGrid);
+    std::vector<ComplexD> il;
+    LatticeFermionD s(FGrid);
+    for(int c0=0;c0<n;c0+=DiagChunk){
+      const int nc = std::min(DiagChunk,n-c0);
+      std::vector<LatticeFermionD> r(nc,FGrid), e(nc,FGrid);
+      std::vector<CVec> c(nc,CGrids.Coarse5d);
+      for(int i=0;i<nc;i++) PVdagM.Op(V[c0+i],r[i]);            // r = A v
+      Coarsening.MrhsProjectorL1.blockProject(r,c);
+      Coarsening.MrhsProjectorL1.blockPromote(e,c);              // P P^dag r
+      for(int i=0;i<nc;i++){
+        const RealD r2 = norm2(r[i]), b2 = norm2(e[i]);
+        Q.Complement(r[i],s);
+        s = r[i] - s;                                             // Pi_V r
+        e[i] = e[i] - s;                                          // (P P^dag - Pi_V) r
+        fspan[c0+i] = norm2(s)/r2;
+        fblk[c0+i]  = norm2(e[i])/r2;
+        fout[c0+i]  = 1.0 - b2/r2;
+        blockInnerProductD(ib,e[i],e[i]);
+        BasisBlockLocal(ib,il);
+        for(int b=0;b<nloc;b++) eloc[b] += real(il[b]);
+        blockInnerProductD(ib,r[i],r[i]);
+        BasisBlockLocal(ib,il);
+        for(int b=0;b<nloc;b++) rloc[b] += real(il[b]);
+      }
+    }
+    Coarsening.MrhsProjectorL1.ReleaseScratch();
+    std::vector<RealD> rblk_loc(nloc), rblk, we;
+    for(int b=0;b<nloc;b++) rblk_loc[b] = eloc[b]/rloc[b];
+    BasisBlockGather(BlockGrid,rblk_loc,rblk);
+    BasisBlockGather(BlockGrid,eloc,we);
+    RealD etot = 0.0;
+    for(auto x : we) etot += x;
+    for(auto &x : we) x /= etot;
+    std::vector<RealD> wsort = we;
+    std::partial_sort(wsort.begin(),wsort.begin()+10,wsort.end(),std::greater<RealD>());
+    RealD etop = 0.0;
+    for(int i=0;i<10;i++) etop += wsort[i];
+    std::vector<RealD> q = BasisQuantiles(rblk,{0.5,0.9,1.0});
+    t_rs = (t_rs+usecond())/1.0e6;
+    std::ostringstream line;
+    line.precision(6);
+    line << "QHMC-RSPLIT traj " << traj << " step " << step << BasisStat("fspan",fspan) << BasisStat("fblk",fblk)
+         << BasisStat("fout",fout) << " rblk_p50 " << q[0] << " rblk_p90 " << q[1] << " rblk_max " << q[2]
+         << " e_top10 " << etop << " base " << 10.0/BlockGrid->gSites();
+    if ( !CoarseLowTop.empty() ) {
+      line << " src " << CoarseLowTag << " src_step " << CoarseLowStep;
+      for(int k=0;k<(int)CoarseLowTop.size();k++){
+        RealD ec = 0.0, rc = 0.0;
+        for(auto b : CoarseLowTop[k]){ ec += we[b]; rc += rblk[b]/CoarseLowTop[k].size(); }
+        line << " e_clu" << k << " " << ec << " rblk_clu" << k << " " << rc;
+      }
+    }
+    line << " seconds " << t_rs;
+    std::cout << GridLogMessage << line.str() << std::endl;
+    std::cout << GridLogMessage << "QHMC-RSPLIT-LIST traj " << traj << " step " << step
+              << " fspan " << BasisList(fspan) << " fblk " << BasisList(fblk) << " fout " << BasisList(fout)
+              << " rblk_worst " << BasisBlockWorst(BlockGrid,rblk,10,true)
+              << " we_worst " << BasisBlockWorst(BlockGrid,we,10,true) << std::endl;
   }
 
   // Principal cosines as mean sin^2, smallest cosine, and counts above 0.99 and 0.9
@@ -619,6 +719,7 @@ public:
                 << " bmed_worst " << BasisBlockWorst(BlockGrid,bmed,10,true)
                 << " bmax_worst " << BasisBlockWorst(BlockGrid,bmax,10,true) << std::endl;
     }
+    if ( S.DiagResidSplit ) ResidSplit(traj,step,Q);
     t_diag = (t_diag+usecond())/1.0e6;
     std::cout << GridLogMessage << line.str() << " seconds " << t_diag << std::endl;
     std::cout << GridLogMessage << lists.str() << std::endl;

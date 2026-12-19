@@ -127,6 +127,11 @@ Author: Patrick Oare
 //                     w_i and each old v_i lies on the ten blocks where the last kept coarse
 //                     eigenvectors P u_0, P u_1 are largest, and |<P u_k, w_i>|/|w_i|
 //                     (QHMC-CORR-CLU), once CoarseEig has kept them; no solves; 0: off
+//   DiagResidSplit    DiagEvery: 1 splits each r_i = A v_i, after the rebuild on a DiagEvery
+//                     step, into span(V), range(P) outside span(V), and the rest, and logs
+//                     where the middle part sits by block, against the kept coarse
+//                     eigenvectors when there are any (QHMC-RSPLIT, -LIST); n applications
+//                     of A, no solves; not with CutExtra (skipped); 0: off
 //   CoarseShift       >=0: the force solve's coarse Krylov solves A_c + CoarseShift instead of
 //                     A_c = P^dag A P, with the dense bottom coarsened from A_c + CoarseShift
 //                     (L2 = P_2^dag A_c P_2 + CoarseShift) and the coarse smoother's shift
@@ -278,7 +283,7 @@ struct QHMCOptional {
   int CorrFineNstep = 0, CorrOrthonormalize = 0, CorrCompare = 0;
   int DiagCoarseEig = 0, DiagCoarseEigRestarts = 40, DiagCoarseEigHarmonic = 0, DiagCoarseEigInverse = 0;
   RealD DiagCoarseEigTol = 1.0e-6;
-  int DiagCorrCoarseEig = 0, DiagCorrCluster = 0;
+  int DiagCorrCoarseEig = 0, DiagCorrCluster = 0, DiagResidSplit = 0;
   RealD CoarseShift = 0.0, CorrCoarseShift = 0.0;
   int CorrGroups = 1;
   RealD CorrKick = 0.0;
@@ -318,6 +323,7 @@ inline bool ReadQHMCParams(int argc,char **argv,QHMCParams &P,QHMCOptional &O)
                                                            {"DiagCoarseEigInverse",&O.DiagCoarseEigInverse},
                                                            {"DiagCorrCoarseEig",&O.DiagCorrCoarseEig},
                                                            {"DiagCorrCluster",&O.DiagCorrCluster},
+                                                           {"DiagResidSplit",&O.DiagResidSplit},
                                                            {"CorrGroups",&O.CorrGroups},
                                                            {"CorrKickEvery",&O.CorrKickEvery}});
       optional.insert(optional.end(),O.extra.begin(),O.extra.end());
@@ -371,6 +377,7 @@ inline bool ReadQHMCParams(int argc,char **argv,QHMCParams &P,QHMCOptional &O)
   GRID_ASSERT( O.DiagCoarseEigInverse>=0 && (!O.DiagCoarseEigInverse || O.DiagCoarseEig) );
   GRID_ASSERT( (O.DiagCorrCoarseEig==0 || O.DiagCorrCoarseEig==1) && (!O.DiagCorrCoarseEig || O.DiagCoarseEig) );
   GRID_ASSERT( (O.DiagCorrCluster==0 || O.DiagCorrCluster==1) && (!O.DiagCorrCluster || O.DiagCoarseEig) );
+  GRID_ASSERT( (O.DiagResidSplit==0 || O.DiagResidSplit==1) && (!O.DiagResidSplit || P.DiagEvery) );
   GRID_ASSERT( O.DiagCoarseEigRestarts>=1 && O.DiagCoarseEigTol>0.0 && (O.DiagCoarseEigHarmonic==0 || O.DiagCoarseEigHarmonic==1) );
   GRID_ASSERT( O.CoarseShift>=0.0 && O.CorrCoarseShift>=0.0 );
   GRID_ASSERT( O.CorrGroups>=1 && NBASIS%(O.CorrGroups*P.CorrNrhs)==0 );
@@ -388,6 +395,7 @@ inline bool ReadQHMCParams(int argc,char **argv,QHMCParams &P,QHMCOptional &O)
             << " DiagCoarseEigRestarts " << O.DiagCoarseEigRestarts << " DiagCoarseEigTol " << O.DiagCoarseEigTol
             << " DiagCoarseEigHarmonic " << O.DiagCoarseEigHarmonic << " DiagCoarseEigInverse " << O.DiagCoarseEigInverse
             << " DiagCorrCoarseEig " << O.DiagCorrCoarseEig << " DiagCorrCluster " << O.DiagCorrCluster
+            << " DiagResidSplit " << O.DiagResidSplit
             << " CoarseShift " << O.CoarseShift << " CorrCoarseShift " << O.CorrCoarseShift
             << " CorrGroups " << O.CorrGroups
             << " CorrKick " << O.CorrKick << " CorrKickEvery " << O.CorrKickEvery << " CorrKickShape " << O.CorrKickShape;
@@ -490,6 +498,7 @@ public:
     s.DiagCoarseEigHarmonic = O.DiagCoarseEigHarmonic; s.DiagCoarseEigTol = O.DiagCoarseEigTol;
     s.DiagCoarseEigInverse = O.DiagCoarseEigInverse;
     s.DiagCorrCluster = O.DiagCorrCluster;
+    s.DiagResidSplit = O.DiagResidSplit;
     return s;
   }
 
