@@ -132,6 +132,12 @@ Author: Patrick Oare
 //                     where the middle part sits by block, against the kept coarse
 //                     eigenvectors when there are any (QHMC-RSPLIT, -LIST); n applications
 //                     of A, no solves; not with CutExtra (skipped); 0: off
+//   DiagCoarseHerm    DiagCoarseEig: 1 splits <x|A|x> = ||PV x||^2 + <PV x|(M-PV) x> for
+//                     x = P u of the first two coarse eigenvectors and of the basis vectors,
+//                     and compresses A_c onto the ten blocks where P u is largest for the
+//                     smallest eigenvalue of its Hermitian part (QHMC-COARSE-HERM, -BASIS);
+//                     about 600 coarse applications and 4 fine M/PV applications per
+//                     eigenvector, 2n for the basis; no solves; 0: off
 //   CoarseShift       >=0: the force solve's coarse Krylov solves A_c + CoarseShift instead of
 //                     A_c = P^dag A P, with the dense bottom coarsened from A_c + CoarseShift
 //                     (L2 = P_2^dag A_c P_2 + CoarseShift) and the coarse smoother's shift
@@ -283,7 +289,7 @@ struct QHMCOptional {
   int CorrFineNstep = 0, CorrOrthonormalize = 0, CorrCompare = 0;
   int DiagCoarseEig = 0, DiagCoarseEigRestarts = 40, DiagCoarseEigHarmonic = 0, DiagCoarseEigInverse = 0;
   RealD DiagCoarseEigTol = 1.0e-6;
-  int DiagCorrCoarseEig = 0, DiagCorrCluster = 0, DiagResidSplit = 0;
+  int DiagCorrCoarseEig = 0, DiagCorrCluster = 0, DiagResidSplit = 0, DiagCoarseHerm = 0;
   RealD CoarseShift = 0.0, CorrCoarseShift = 0.0;
   int CorrGroups = 1;
   RealD CorrKick = 0.0;
@@ -324,6 +330,7 @@ inline bool ReadQHMCParams(int argc,char **argv,QHMCParams &P,QHMCOptional &O)
                                                            {"DiagCorrCoarseEig",&O.DiagCorrCoarseEig},
                                                            {"DiagCorrCluster",&O.DiagCorrCluster},
                                                            {"DiagResidSplit",&O.DiagResidSplit},
+                                                           {"DiagCoarseHerm",&O.DiagCoarseHerm},
                                                            {"CorrGroups",&O.CorrGroups},
                                                            {"CorrKickEvery",&O.CorrKickEvery}});
       optional.insert(optional.end(),O.extra.begin(),O.extra.end());
@@ -378,6 +385,7 @@ inline bool ReadQHMCParams(int argc,char **argv,QHMCParams &P,QHMCOptional &O)
   GRID_ASSERT( (O.DiagCorrCoarseEig==0 || O.DiagCorrCoarseEig==1) && (!O.DiagCorrCoarseEig || O.DiagCoarseEig) );
   GRID_ASSERT( (O.DiagCorrCluster==0 || O.DiagCorrCluster==1) && (!O.DiagCorrCluster || O.DiagCoarseEig) );
   GRID_ASSERT( (O.DiagResidSplit==0 || O.DiagResidSplit==1) && (!O.DiagResidSplit || P.DiagEvery) );
+  GRID_ASSERT( (O.DiagCoarseHerm==0 || O.DiagCoarseHerm==1) && (!O.DiagCoarseHerm || O.DiagCoarseEig) );
   GRID_ASSERT( O.DiagCoarseEigRestarts>=1 && O.DiagCoarseEigTol>0.0 && (O.DiagCoarseEigHarmonic==0 || O.DiagCoarseEigHarmonic==1) );
   GRID_ASSERT( O.CoarseShift>=0.0 && O.CorrCoarseShift>=0.0 );
   GRID_ASSERT( O.CorrGroups>=1 && NBASIS%(O.CorrGroups*P.CorrNrhs)==0 );
@@ -395,7 +403,7 @@ inline bool ReadQHMCParams(int argc,char **argv,QHMCParams &P,QHMCOptional &O)
             << " DiagCoarseEigRestarts " << O.DiagCoarseEigRestarts << " DiagCoarseEigTol " << O.DiagCoarseEigTol
             << " DiagCoarseEigHarmonic " << O.DiagCoarseEigHarmonic << " DiagCoarseEigInverse " << O.DiagCoarseEigInverse
             << " DiagCorrCoarseEig " << O.DiagCorrCoarseEig << " DiagCorrCluster " << O.DiagCorrCluster
-            << " DiagResidSplit " << O.DiagResidSplit
+            << " DiagResidSplit " << O.DiagResidSplit << " DiagCoarseHerm " << O.DiagCoarseHerm
             << " CoarseShift " << O.CoarseShift << " CorrCoarseShift " << O.CorrCoarseShift
             << " CorrGroups " << O.CorrGroups
             << " CorrKick " << O.CorrKick << " CorrKickEvery " << O.CorrKickEvery << " CorrKickShape " << O.CorrKickShape;
@@ -499,6 +507,7 @@ public:
     s.DiagCoarseEigInverse = O.DiagCoarseEigInverse;
     s.DiagCorrCluster = O.DiagCorrCluster;
     s.DiagResidSplit = O.DiagResidSplit;
+    s.DiagCoarseHerm = O.DiagCoarseHerm;
     return s;
   }
 
@@ -533,6 +542,9 @@ public:
     sRNG.SeedFixedIntegers({9,10,11,12});
     if ( O.CorrKick>0.0 ) RNGkick.SeedFixedIntegers({25,26,27,28});
     Basis = &Coarsening.rawNull;
+    // M and PV of A = PV^dag M, re-imported in place at every field (QHMC-COARSE-HERM)
+    Diag.ApplyM  = [this](const LatticeFermionD &in,LatticeFermionD &out){ Ddwf.M(in,out); };
+    Diag.ApplyPV = [this](const LatticeFermionD &in,LatticeFermionD &out){ Dpv.M(in,out); };
     std::cout << GridLogMessage << "Coarse sector precision (compiled): "
               << (sizeof(typename GridTypeMapper<CoarseScalar_t>::scalar_type)==sizeof(ComplexF) ? "fp32" : "fp64")
               << ", nbasis " << NBASIS << std::endl;

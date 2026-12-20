@@ -147,6 +147,37 @@ Author: Patrick Oare
 // coarse failure comes from how the block pieces of V rotate, not from what is left in
 // range(P).  Only for the coarsening's own raw basis (no CutExtra), where span(V) is inside
 // range(P).  n applications of A, n span projections and 2n block norms; no solves.
+// QHMC-COARSE-HERM (DiagCoarseHerm 1): for the first two coarse eigenvectors, what sets the
+// sign of Re lambda.  P is block orthonormal, so for A_c u = lambda u with |u| = 1 and x = P u,
+// |x| = 1 and <x|A|x> = u^dag A_c u = lambda exactly: Re lambda < 0 needs a unit x in range(P)
+// with Re <x|A|x> < 0, a negative direction of the Hermitian part H = (A + A^dag)/2 inside
+// range(P).  With A = PV^dag M,
+//   <x|A|x> = <PV x|M x> = ||PV x||^2 + <PV x|(M - PV) x>,
+// a part that is never negative and a cross term that can be (M - PV is the mass term, linear
+// in m - 1).  Per eigenvector:
+//   pnorm2      ||P u||^2, 1 when P is orthonormal (the identity above needs it)
+//   pv2         ||PV x||^2
+//   cr_re/_im   <PV x|(M - PV) x>; pv2 + cr = lam to the eigenvector's accuracy
+//   dm2         ||(M - PV) x||^2, so |cr| <= sqrt(pv2 dm2)
+// QHMC-COARSE-HERM-BASIS: pv2 and cr_re of the normalized basis vectors, for scale.  A large
+// pv2 keeps Re lambda positive however the cross term falls; a basis of good null vectors
+// has small pv2 and leaves the cross term to decide.
+// The cluster: the coarse operator has no adjoint (its Mdag is M), so lambda_min of
+// H_c = (A_c + A_c^dag)/2 over the whole coarse space is out of reach without fine
+// applications.  Instead A_c is compressed onto the nbasis coarse unit vectors of each of
+// the ten blocks where P u is largest (LOC's top ten): Mcl = E^dag A_c E, n = 10 nbasis,
+// built column by column from n coarse applications.  The compression of H_c is the
+// Hermitian part of Mcl, so by interlacing
+//   hmin   lambda_min((Mcl + Mcl^dag)/2) >= lambda_min(H_c),
+// and hmin < 0 proves H_c, hence H on range(P), has a negative direction on the cluster,
+// whatever lambda does.  hmin1 is the same for the top block alone (nbasis x nbasis);
+// lcl and lcl1 the eigenvalue of smallest real part of Mcl and of its top block; wcl the
+// weight of u on the cluster and rqcl = uc^dag Mcl uc/wcl the part of lambda the cluster
+// carries by itself (uc: u on the cluster).  hmin < 0 while lambda > 0: the negative
+// direction is there before the crossing and non-normality hides it.  hmin > 0 down to the
+// crossing step: the cluster's Hermitian part turns indefinite as lambda falls.  n coarse
+// applications and 10 n site reads per eigenvector; skipped when the coarse grid at Nrhs 1
+// and the block grid differ in shape, and the split when the driver gave no M and PV.
 // The Krylov-Schur run uses Nk = 3 DiagCoarseEig, Nm = 6 DiagCoarseEig, at most
 // DiagCoarseEigRestarts restarts and tolerance DiagCoarseEigTol relative to the largest
 // eigenvalue; with DiagCoarseEigHarmonic 1, harmonic Ritz values with shift 0 and the
@@ -166,6 +197,7 @@ struct QHMCDiagSettings {
   RealD DiagCoarseEigTol = 1.0e-6;
   int DiagCorrCluster = 0;
   int DiagResidSplit = 0;
+  int DiagCoarseHerm = 0;
 };
 
 template<class Coarsening_t,class Op_t>
@@ -196,6 +228,8 @@ public:
   std::string CoarseLowTag = "";                   // the CoarseEig call that kept them (QHMC-CORR-CLU src)
   int CoarseLowStep = -1;
   std::vector<std::vector<RealD> > CluW, CluV, CluCos;  // QHMC-CORR-CLU, [k][i]
+  // M and PV of A = PV^dag M at the current field, for QHMC-COARSE-HERM; set by the driver
+  std::function<void(const LatticeFermionD &,LatticeFermionD &)> ApplyM, ApplyPV;
 
   QHMCDiagnostics(const QHMCDiagSettings &s,Coarsening_t &C,Op_t &A,GridCartesian *fgrid,MGCoarseGrids &cgrids,MGFineGridsF &fgridsf)
     : S(s), Coarsening(C), PVdagM(A), FGrid(fgrid), CGrids(cgrids), FGridsF(fgridsf), RNGtest(fgrid), RNGcr(fgrid),
@@ -258,6 +292,7 @@ public:
     std::vector<RealD> wloc, w;
     const bool keep = S.DiagCoarseEigInverse || S.DiagCorrCluster || S.DiagResidSplit;
     if ( keep ) { CoarseLow.clear(); CoarseLowTop.clear(); CoarseLowTag = "COARSE-EIG"+tag; CoarseLowStep = step; }
+    if ( S.DiagCoarseHerm ) CoarseHermBasis(traj,step,tag);
     for(int k=0;k<n;k++){
       u = U[k];
       u = u*(1.0/std::sqrt(norm2(u)));
@@ -303,6 +338,7 @@ public:
           loc << ":" << w[top[i]] << ":" << lmin[top[i]] << ":" << lrank[top[i]];
         }
         std::cout << GridLogMessage << loc.str() << std::endl;
+        if ( S.DiagCoarseHerm ) CoarseHerm(traj,step,tag,k,u,lam,Pu[0],top);
         if ( keep ) {
           CoarseLow.push_back(Pu[0]*(1.0/std::sqrt(norm2(Pu[0]))));
           CoarseLowTop.push_back(std::vector<int64_t>(top.begin(),top.begin()+10));
@@ -314,6 +350,108 @@ public:
               << " seconds " << t_ce << " nconv " << nconv << " ritz_est " << BasisList(ritz)
               << " lam_re " << BasisList(lre) << " lam_im " << BasisList(lim) << " resid " << BasisList(res)
               << " cc " << BasisList(ccf) << " pr " << BasisList(pr) << " rnorm " << BasisList(rn) << std::endl;
+  }
+
+  // QHMC-COARSE-HERM-BASIS: ||PV v||^2 and Re <PV v|(M - PV) v> of each normalized basis vector
+  void CoarseHermBasis(int traj,int step,const std::string &tag)
+  {
+    if ( !(ApplyM && ApplyPV) ) return;
+    const int n = Basis->size();
+    std::vector<RealD> pv2(n), cr(n);
+    LatticeFermionD x(FGrid), Mx(FGrid), PVx(FGrid);
+    for(int i=0;i<n;i++){
+      x = (*Basis)[i]*(1.0/std::sqrt(norm2((*Basis)[i])));
+      ApplyM(x,Mx);
+      ApplyPV(x,PVx);
+      pv2[i] = norm2(PVx);
+      Mx = Mx - PVx;
+      cr[i] = real(innerProduct(PVx,Mx));
+    }
+    std::cout << GridLogMessage << "QHMC-COARSE-HERM-BASIS" << tag << " traj " << traj << " step " << step
+              << BasisStat("pv2",pv2) << BasisStat("cr_re",cr) << std::endl;
+  }
+
+  // QHMC-COARSE-HERM for coarse eigenvector k: u normalized, lam = <u|A_c|u>, Pu = P u,
+  // top = the ten blocks where P u is largest
+  void CoarseHerm(int traj,int step,const std::string &tag,int k,const CVec &u,ComplexD lam,
+                  const LatticeFermionD &Pu,const std::vector<int64_t> &top)
+  {
+    RealD t_ch = -usecond();
+    std::ostringstream line;
+    line.precision(6);
+    line << "QHMC-COARSE-HERM" << tag << " traj " << traj << " step " << step << " vec " << k
+         << " lam_re " << real(lam) << " lam_im " << imag(lam);
+    // <x|A|x> = ||PV x||^2 + <PV x|(M - PV) x>, x = P u/||P u||
+    if ( ApplyM && ApplyPV ) {
+      LatticeFermionD x(FGrid), Mx(FGrid), PVx(FGrid);
+      const RealD px = norm2(Pu);
+      x = Pu*(1.0/std::sqrt(px));
+      ApplyM(x,Mx);
+      ApplyPV(x,PVx);
+      const RealD pv2 = norm2(PVx);
+      Mx = Mx - PVx;
+      const ComplexD cr = innerProduct(PVx,Mx);
+      line << " pnorm2 " << px << " pv2 " << pv2 << " cr_re " << real(cr) << " cr_im " << imag(cr)
+           << " dm2 " << norm2(Mx);
+    } else {
+      line << " split skipped";
+    }
+    // A_c compressed onto the nbasis unit vectors of each block in top
+    GridBase *cg = u.Grid();
+    const Coordinate cd = cg->FullDimensions();
+    const Coordinate bd = BlockGrid->FullDimensions();
+    bool same = cd.size()==bd.size();
+    for(int d=0; same && d<(int)cd.size(); d++) same = (cd[d]==bd[d]);
+    if ( !same ) {
+      line << " cluster skipped";
+    } else {
+      typedef typename CVec::scalar_object CSite;
+      typedef typename GridTypeMapper<CSite>::scalar_type CS;
+      const int nb = GridTypeMapper<CSite>::count;
+      const int nbk = top.size(), n = nbk*nb;
+      std::vector<Coordinate> cc(nbk,Coordinate(bd.size()));
+      for(int i=0;i<nbk;i++) Lexicographic::CoorFromIndex(cc[i],top[i],bd);
+      NonHermitianLinearOperator<typename Coarsening_t::CoarseOperator,CVec> LinOpC(Coarsening.CoarseOpPV);
+      Eigen::MatrixXcd Mcl(n,n);
+      Eigen::VectorXcd uc(n);
+      CVec e(cg), Ae(cg);
+      CSite s;
+      for(int i=0;i<nbk;i++){
+        peekSite(s,u,cc[i]);
+        for(int a=0;a<nb;a++){ CS z = ((CS *)&s)[a]; uc(i*nb+a) = std::complex<double>(z.real(),z.imag()); }
+      }
+      for(int j=0;j<n;j++){
+        e = Zero();
+        s = Zero();
+        ((CS *)&s)[j%nb] = CS(1.0);
+        pokeSite(s,e,cc[j/nb]);
+        LinOpC.Op(e,Ae);
+        for(int i=0;i<nbk;i++){
+          peekSite(s,Ae,cc[i]);
+          for(int a=0;a<nb;a++){ CS z = ((CS *)&s)[a]; Mcl(i*nb+a,j) = std::complex<double>(z.real(),z.imag()); }
+        }
+      }
+      Eigen::MatrixXcd Hcl = 0.5*(Mcl + Mcl.adjoint());
+      Eigen::MatrixXcd M1  = Mcl.topLeftCorner(nb,nb);
+      Eigen::MatrixXcd H1  = Hcl.topLeftCorner(nb,nb);
+      Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> hs (Hcl,Eigen::EigenvaluesOnly);
+      Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> hs1(H1 ,Eigen::EigenvaluesOnly);
+      Eigen::ComplexEigenSolver<Eigen::MatrixXcd> es (Mcl,false);
+      Eigen::ComplexEigenSolver<Eigen::MatrixXcd> es1(M1 ,false);
+      auto lowre = [](const Eigen::VectorXcd &ev){
+        int m = 0;
+        for(int i=1;i<ev.size();i++) if ( ev(i).real() < ev(m).real() ) m = i;
+        return ev(m);
+      };
+      const std::complex<double> lcl = lowre(es.eigenvalues()), lcl1 = lowre(es1.eigenvalues());
+      const RealD wcl = uc.squaredNorm();
+      const std::complex<double> rqcl = uc.dot(Mcl*uc)/wcl;   // dot conjugates its left side
+      line << " ncl " << nbk << " n " << n << " hmin " << hs.eigenvalues()(0) << " hmin1 " << hs1.eigenvalues()(0)
+           << " lcl_re " << lcl.real() << " lcl_im " << lcl.imag() << " lcl1_re " << lcl1.real() << " lcl1_im " << lcl1.imag()
+           << " wcl " << wcl << " rqcl_re " << rqcl.real() << " rqcl_im " << rqcl.imag();
+    }
+    t_ch = (t_ch+usecond())/1.0e6;
+    std::cout << GridLogMessage << line.str() << " seconds " << t_ch << std::endl;
   }
 
   // Inverse iteration from the P u that CoarseEig kept.  Solve(src,sol) solves A sol = src
