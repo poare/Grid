@@ -27,6 +27,8 @@ directory
 *************************************************************************************/
 /*  END LEGAL */
 #include <Grid/Grid.h>
+#include <Grid/parallelIO/IldgIOtypes.h>
+#include <Grid/parallelIO/IldgIO.h>
 
 using namespace std;
 using namespace Grid;
@@ -38,6 +40,16 @@ typedef typename WilsonFermionD::FermionField FermionField;
 
 RealD AllZero(RealD x) { return 0.; }
 
+template <class T> void writeFile(T& in, std::string const fname){
+#ifdef HAVE_LIME
+  Grid::emptyUserRecord record;
+  Grid::ScidacWriter WR(in.Grid()->IsBoss());
+  WR.open(fname);
+  WR.writeScidacFieldRecord(in,record,0); // Lexico
+  WR.close();
+#endif
+}
+
 namespace Grid {
 
 struct LanczosParameters: Serializable {
@@ -48,7 +60,12 @@ struct LanczosParameters: Serializable {
 	  			Integer, ChebyOrder,
 	  			RealD, MassStep,
 	  			RealD, MassEnd,
-	  			Integer, Nstop)
+	  			Integer, Nstop,
+	  			Integer, SaveDensity)
+// SaveDensity: > 0 writes, for the first SaveDensity eigenvectors at every mass, the site density |v(x)|^2
+// and the chirality density v(x)^dag g5 v(x) (spin and colour summed, GRID_D_Complex SciDAC) to
+// ./dens_<mass>_<i> and ./chi_<mass>_<i>, and logs each one's participation ratio
+// (sum n)^2/(V sum n^2), V the number of sites ("LOC mass i h chi pr"); 0 or missing: off.
 // MassStep, MassEnd, Nstop: the scan is mass, mass + MassStep, ... down to MassEnd (inclusive), with the
 // Nstop lowest |h| printed at each mass. The XML reader leaves a missing field at 0, so MassStep >= 0,
 // MassEnd >= mass and Nstop <= 0 mean "not given" and fall back to the original -0.1, -4.9 and 10.
@@ -67,6 +84,7 @@ struct LanczosParameters: Serializable {
       MassStep = -0.1;
       MassEnd  = -4.9;
       Nstop    = 10;
+      SaveDensity = 0;
 //    MetropolisTest    = true;
 //    NoMetropolisUntil = 10;
 //    StartTrajectory   = 0;
@@ -220,6 +238,22 @@ for (int k = 0; k < NMass; k++) {
     tmp = g5*evec[i];
     dot = innerProduct(tmp,evec[i]);
     std::cout << mass << " : " << eval[i]  << " " << real(dot) << " " << imag(dot)  << std::endl ;
+  }
+  // Site and chirality densities of the first SaveDensity eigenvectors (LOC lines, dens_/chi_ files)
+  for (int i = 0; i < std::min((int)LanParams.SaveDensity, Nconv) ; i++) {
+    LatticeComplexD n(UGrid), q(UGrid);
+    n = localInnerProduct(evec[i],evec[i]);
+    tmp = g5*evec[i];
+    q = localInnerProduct(evec[i],tmp);
+    const RealD s1 = real(TensorRemove(sum(n)));
+    const RealD s2 = real(TensorRemove(sum(n*n)));
+    const RealD pr = s1*s1/(UGrid->gSites()*s2);
+    std::cout << GridLogMessage << "LOC " << mass << " " << i << " " << eval[i] << " "
+              << real(TensorRemove(sum(q)))/s1 << " " << pr << std::endl;
+    std::stringstream tag;
+    tag << std::fixed << std::setprecision(2) << mass << "_" << i;
+    writeFile(n,"dens_"+tag.str());
+    writeFile(q,"chi_"+tag.str());
   }
   src  = evec[0]+evec[1]+evec[2];
 }
