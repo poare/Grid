@@ -176,8 +176,9 @@ Author: Patrick Oare
 // carries by itself (uc: u on the cluster).  hmin < 0 while lambda > 0: the negative
 // direction is there before the crossing and non-normality hides it.  hmin > 0 down to the
 // crossing step: the cluster's Hermitian part turns indefinite as lambda falls.  n coarse
-// applications and 10 n site reads per eigenvector; skipped when the coarse grid at Nrhs 1
-// and the block grid differ in shape, and the split when the driver gave no M and PV.
+// applications and 10 n site reads per eigenvector.  The coarse grid at Nrhs 1 carries the
+// rhs dimension (extent 1) ahead of the block grid's; the cluster is skipped when the rest
+// differ in shape, and the split when the driver gave no M and PV.
 // The Krylov-Schur run uses Nk = 3 DiagCoarseEig, Nm = 6 DiagCoarseEig, at most
 // DiagCoarseEigRestarts restarts and tolerance DiagCoarseEigTol relative to the largest
 // eigenvalue; with DiagCoarseEigHarmonic 1, harmonic Ritz values with shift 0 and the
@@ -400,8 +401,9 @@ public:
     GridBase *cg = u.Grid();
     const Coordinate cd = cg->FullDimensions();
     const Coordinate bd = BlockGrid->FullDimensions();
-    bool same = cd.size()==bd.size();
-    for(int d=0; same && d<(int)cd.size(); d++) same = (cd[d]==bd[d]);
+    const int off = (int)cd.size() - (int)bd.size();   // 1: the rhs dimension comes first
+    bool same = (off==0 || (off==1 && cd[0]==1));
+    for(int d=0; same && d<(int)bd.size(); d++) same = (cd[d+off]==bd[d]);
     if ( !same ) {
       line << " cluster skipped";
     } else {
@@ -409,8 +411,13 @@ public:
       typedef typename GridTypeMapper<CSite>::scalar_type CS;
       const int nb = GridTypeMapper<CSite>::count;
       const int nbk = top.size(), n = nbk*nb;
-      std::vector<Coordinate> cc(nbk,Coordinate(bd.size()));
-      for(int i=0;i<nbk;i++) Lexicographic::CoorFromIndex(cc[i],top[i],bd);
+      std::vector<Coordinate> cc(nbk,Coordinate(cd.size()));
+      Coordinate b(bd.size());
+      for(int i=0;i<nbk;i++){
+        Lexicographic::CoorFromIndex(b,top[i],bd);
+        if ( off ) cc[i][0] = 0;
+        for(int d=0;d<(int)bd.size();d++) cc[i][d+off] = b[d];
+      }
       NonHermitianLinearOperator<typename Coarsening_t::CoarseOperator,CVec> LinOpC(Coarsening.CoarseOpPV);
       Eigen::MatrixXcd Mcl(n,n);
       Eigen::VectorXcd uc(n);

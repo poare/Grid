@@ -99,6 +99,14 @@ Author: Patrick Oare
 //                     script still compacts the log); 0: off
 //   CorrFineNstep     >0 sets the fine smoother's GCR steps in the update's V-cycle only (the
 //                     force solve keeps MultiGrid.FineSmoother); 0: the same smoother
+//   CorrMmax          >0 sets the search directions the update's GCR keeps (its Mmax); the force
+//                     solve keeps MultiGrid.Outer.Mmax; 0: the same Mmax
+//   CorrCleanup       >0: after each update of the whole basis and before the rebuild, one
+//                     inverse-iteration pass at U on every basis vector, v -> x/|x| with x from
+//                     CorrCleanup restarts of unpreconditioned GCR(10,10) on A(U) x = v from zero
+//                     (RefineBasisGCR, relative tolerance 0.1).  A weak filter, meant to remove
+//                     the high modes the update leaves in v.  QHMC-CLEANUP logs it, outside
+//                     update_seconds; not with CorrGroups; 0: off
 //   CorrOrthonormalize 1 orthonormalizes the basis after each update, before the rebuild:
 //                     modified Gram-Schmidt in index order, done as V -> V L^{-dag} with
 //                     V^dag V = L L^dag (Cholesky, from the update's Gram matrix; one
@@ -287,6 +295,7 @@ struct QHMCParams : Serializable {
 struct QHMCOptional {
   int SolveMGEvery = 1, CorrIterations = 0, CorrProjectEnds = 0, CorrBlockProject = 0, KillAfterCaps = 0;
   int CorrFineNstep = 0, CorrOrthonormalize = 0, CorrCompare = 0;
+  int CorrMmax = 0, CorrCleanup = 0;
   int DiagCoarseEig = 0, DiagCoarseEigRestarts = 40, DiagCoarseEigHarmonic = 0, DiagCoarseEigInverse = 0;
   RealD DiagCoarseEigTol = 1.0e-6;
   int DiagCorrCoarseEig = 0, DiagCorrCluster = 0, DiagResidSplit = 0, DiagCoarseHerm = 0;
@@ -323,6 +332,7 @@ inline bool ReadQHMCParams(int argc,char **argv,QHMCParams &P,QHMCOptional &O)
                                                            {"CorrIterations",&O.CorrIterations},{"CorrProjectEnds",&O.CorrProjectEnds},
                                                            {"CorrBlockProject",&O.CorrBlockProject},{"KillAfterCaps",&O.KillAfterCaps},
                                                            {"CorrFineNstep",&O.CorrFineNstep},{"CorrOrthonormalize",&O.CorrOrthonormalize},
+                                                           {"CorrMmax",&O.CorrMmax},{"CorrCleanup",&O.CorrCleanup},
                                                            {"DiagCoarseEig",&O.DiagCoarseEig},
                                                            {"DiagCoarseEigRestarts",&O.DiagCoarseEigRestarts},
                                                            {"DiagCoarseEigHarmonic",&O.DiagCoarseEigHarmonic},
@@ -379,6 +389,8 @@ inline bool ReadQHMCParams(int argc,char **argv,QHMCParams &P,QHMCOptional &O)
   GRID_ASSERT( O.CorrBlockProject>=0 && O.CorrBlockProject<=2 );
   GRID_ASSERT( O.KillAfterCaps>=0 );
   GRID_ASSERT( O.CorrFineNstep>=0 );
+  GRID_ASSERT( O.CorrMmax>=0 );
+  GRID_ASSERT( O.CorrCleanup>=0 && (!O.CorrCleanup || O.CorrGroups==1) );
   GRID_ASSERT( O.CorrOrthonormalize>=0 && O.CorrOrthonormalize<=1 );
   GRID_ASSERT( O.DiagCoarseEig>=0 && (!O.DiagCoarseEig || P.DiagEvery) );
   GRID_ASSERT( O.DiagCoarseEigInverse>=0 && (!O.DiagCoarseEigInverse || O.DiagCoarseEig) );
@@ -399,6 +411,7 @@ inline bool ReadQHMCParams(int argc,char **argv,QHMCParams &P,QHMCOptional &O)
             << " CorrIterations " << O.CorrIterations << " CorrProjectEnds " << O.CorrProjectEnds
             << " CorrBlockProject " << O.CorrBlockProject << " KillAfterCaps " << O.KillAfterCaps
             << " CorrFineNstep " << O.CorrFineNstep << " CorrOrthonormalize " << O.CorrOrthonormalize
+            << " CorrMmax " << O.CorrMmax << " CorrCleanup " << O.CorrCleanup
             << " DiagCoarseEig " << O.DiagCoarseEig
             << " DiagCoarseEigRestarts " << O.DiagCoarseEigRestarts << " DiagCoarseEigTol " << O.DiagCoarseEigTol
             << " DiagCoarseEigHarmonic " << O.DiagCoarseEigHarmonic << " DiagCoarseEigInverse " << O.DiagCoarseEigInverse
@@ -789,7 +802,8 @@ public:
         MrhsProjectedPreconditioner<LatticeFermionD> QM(Q,Solver->ThreeLevelPrecon,!O.CorrProjectEnds);
         RangeProjectedOperator<LatticeFermionD> QA(Q,Acorr,!O.CorrProjectEnds);
         MrhsPGCRNonHermitian<LatticeFermionD> GCR(O.CorrIterations ? 0.0 : P.CorrTol,O.CorrIterations ? 1 : P.CorrMaxRestarts,
-                                                  QA,QM,P.MultiGrid.Outer.Mmax,O.CorrIterations ? O.CorrIterations : P.MultiGrid.Outer.Nstep);
+                                                  QA,QM,O.CorrMmax ? O.CorrMmax : P.MultiGrid.Outer.Mmax,
+                                                  O.CorrIterations ? O.CorrIterations : P.MultiGrid.Outer.Nstep);
         GCR.Name("Fcorrect");
         GCR.SetZeroGuess(1);
         GCR(rhs,w);
@@ -978,6 +992,21 @@ public:
     t_update = (t_update+usecond())/1.0e6;
     uint64_t mv_update = counter.Get("update") - m0;
     RealD mem_update = FreeDeviceMB();
+
+    // CorrCleanup: one shallow inverse-iteration pass per vector at U, after the whole update
+    // (Pi_perp is rebuilt from the current basis for each batch) and outside update_seconds
+    if ( O.CorrCleanup ) {
+      RealD null_update = InvarianceResidual((*Basis),PVdagM);
+      counter.Set("cleanup");
+      uint64_t c0 = counter.Get("cleanup");
+      RealD t_clean = -usecond();
+      RefineBasisGCR((*Basis),CountedPVdagM,(int)Basis->size(),0.1,O.CorrCleanup);
+      t_clean = (t_clean+usecond())/1.0e6;
+      RealD null_clean = InvarianceResidual((*Basis),PVdagM);
+      std::cout << GridLogMessage << "QHMC-CLEANUP traj " << traj << " step " << step << " restarts " << O.CorrCleanup
+                << " null_before " << null_update << " null_after " << null_clean
+                << " matvecs " << counter.Get("cleanup")-c0 << " seconds " << t_clean << std::endl;
+    }
 
     RealD t_rebuild = -usecond();
     Rebuild(O.CoarseShift);
