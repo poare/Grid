@@ -28,6 +28,14 @@
          rho = <R'|Gamma M|R> / <R'|Gamma PV|R> ,   R' the vector at theta^* (R' = R for real theta),
        the average PV^{-1}M eigenvalue in R: about 1 for a ladder mode, about lambda for an overlap mode.
 
+    6. The dropped levels. With P the projector on the K doublets kept, eta = Gamma PV^{-\dag} and y_j = eta x_j,
+         C = P A^{-1} (1-P) A^{-1} P = Q XE - F0^2,   XE_ij = <x_i|y_j> .
+       F0 c = c/theta becomes (F0 + theta C) c = c/theta when A^{-1} between dropped levels is neglected against
+       1/theta. To first order (c' the vector at theta^*)
+         dtheta/theta = - theta^2 <c'|Q^{-1} C|c> / <c'|Q^{-1}|c> ,
+       which is the error estimate. The solutions of the full equation are the corrected theta.
+       One more solve per vector: eta x = PV^{-1} Gamma x.
+
     Usage:
       Example_pvdagm_doublets <config> <outfile> --grid ... --mpi ... [--Ls 32] [--mass 0.1] [--M5 1.4]
         [--Ndoub 12] [--Nk 24] [--Nm 80] [--resid 1e-9] [--maxit 1000]
@@ -40,7 +48,12 @@
       DOUBLET n mu g++ g-- |g+-| type theta1 theta2
       THETA   K a theta krein rho                    eigenvalues from the lowest K doublets
       TRUNC   K a theta                              same doublets, eigenvalues of A_ij
-    <outfile> holds F0, Q, A, X_M = <x_i|Gamma M|x_j> and X_Q = <x_i|Gamma PV|x_j>, one "name i j re im" per line.
+      SOLVEPV j |Gamma PV y - x|/|x|
+      ETA     |<v_i|y_j> - (Q^{-1} F0)_ij|/|Q^{-1} F0|
+      ERR     K a theta dtheta/theta                 error estimate for THETA K a
+      THETAC  K a theta krein                        corrected theta, K doublets
+      ERR1, THETAC1 n a ...                          the same for doublet n alone
+    <outfile> holds F0, Q, A, X_M = <x_i|Gamma M|x_j>, X_Q = <x_i|Gamma PV|x_j> and XE, one "name i j re im" per line.
     Vector order: j = 2n is |n,+>, j = 2n+1 is |n,->.
 
     Source file: ./examples/Example_pvdagm_doublets.cc
@@ -91,6 +104,43 @@ static void lowTheta(const Mat &F0, std::vector<cplx> &theta, Mat &c)
 }
 
 static bool isReal(cplx theta) { return std::abs(theta.imag()) < 1.0e-9 * std::abs(theta); }
+
+// First-order dtheta/theta from the dropped levels, for each eigenpair of F0
+static std::vector<cplx> outsideError(const Mat &F0, const Mat &C, const Mat &Qinv)
+{
+  std::vector<cplx> th, err;  Mat c;
+  lowTheta(F0, th, c);
+  int n = F0.rows();
+  for (int a = 0; a < n; a++) {
+    int b = a;                                          // index of theta^*
+    if (!isReal(th[a])) {
+      for (int k = 0; k < n; k++) if (std::abs(th[k] - std::conj(th[a])) < std::abs(th[b] - std::conj(th[a]))) b = k;
+    }
+    cplx num = c.col(b).dot(Qinv * C * c.col(a));       // dot conjugates the first argument
+    cplx den = c.col(b).dot(Qinv * c.col(a));
+    err.push_back(-th[a] * th[a] * num / den);
+  }
+  return err;
+}
+
+// Solutions of (F0 + theta C) c = c/theta, the n lowest of the 2n eigenvalues of the linearized problem, with Krein signs
+static void correctedTheta(const Mat &F0, const Mat &C, const Mat &Qinv, std::vector<cplx> &theta, std::vector<std::string> &krein)
+{
+  int n = F0.rows();
+  Mat L = Mat::Zero(2*n, 2*n), c;
+  L.topLeftCorner(n,n)    = F0;
+  L.topRightCorner(n,n)   = C;
+  L.bottomLeftCorner(n,n) = Mat::Identity(n,n);
+  lowTheta(L, theta, c);
+  theta.resize(n);
+  krein.assign(n, "0");
+  for (int a = 0; a < n; a++) {
+    if (!isReal(theta[a])) continue;
+    Mat u = c.col(a).head(n);
+    cplx k = (u.adjoint() * Qinv * (u + theta[a] * theta[a] * C * u))(0,0);
+    krein[a] = (k.real() > 0) ? "+" : "-";
+  }
+}
 
 int main (int argc, char ** argv)
 {
@@ -224,7 +274,7 @@ int main (int argc, char ** argv)
   ConjugateGradient<FermionField>         CG(cgTol, cgMaxIt);
   SchurRedBlackDiagTwoSolve<FermionField> Schur(CG);
 
-  Mat F0(N,N), Q(N,N), Atr(N,N), XM(N,N), XQ(N,N);
+  Mat F0(N,N), Q(N,N), Atr(N,N), XM(N,N), XQ(N,N), XE(N,N), VY(N,N);
   std::vector<FermionField> PVs(N, FGrid);
   for (int j = 0; j < N; j++) Dpv.M(v[j], PVs[j]);
   for (int j = 0; j < N; j++) {
@@ -255,6 +305,18 @@ int main (int argc, char ** argv)
       XQ(i,j) = dot(x[i], PVv);
     }
   }
+  for (int j = 0; j < N; j++) {                         // y = eta x_j = PV^{-1} Gamma x_j, held in PVv
+    G5R5(t5, x[j]);
+    PVv = Zero();
+    Schur(Dpv, t5, PVv);
+    Dpv.M(PVv, Mv);  G5R5(t5, Mv);
+    t5 = t5 - x[j];
+    std::cout << GridLogMessage << "SOLVEPV " << j << " " << std::sqrt(norm2(t5) / norm2(x[j])) << std::endl;
+    for (int i = 0; i < N; i++) {
+      XE(i,j) = dot(x[i], PVv);
+      VY(i,j) = dot(v[i], PVv);
+    }
+  }
 
   if (UGrid->IsBoss()) {
     std::ofstream f(outFile);
@@ -265,7 +327,7 @@ int main (int argc, char ** argv)
       for (int i = 0; i < N; i++) for (int j = 0; j < N; j++)
         f << name << " " << i << " " << j << " " << X(i,j).real() << " " << X(i,j).imag() << "\n";
     };
-    dump("F0", F0);  dump("Q", Q);  dump("A", Atr);  dump("XM", XM);  dump("XQ", XQ);
+    dump("F0", F0);  dump("Q", Q);  dump("A", Atr);  dump("XM", XM);  dump("XQ", XQ);  dump("XE", XE);
     GRID_ASSERT(f.good());
   }
 
@@ -275,6 +337,25 @@ int main (int argc, char ** argv)
   std::cout << GridLogMessage << "HERM " << (GMinv - GMinv.adjoint()).norm() / GMinv.norm() << std::endl;
   GMinv = (0.5 * (GMinv + GMinv.adjoint())).eval();
   F0    = GMinv * Q.inverse();
+  Mat Qinv = Q.inverse();
+  std::cout << GridLogMessage << "ETA " << (VY - Qinv * F0).norm() / (Qinv * F0).norm() << std::endl;
+  XE = (0.5 * (XE + XE.adjoint())).eval();
+  // C for the vectors i0 .. i0+n-1 kept
+  auto outside = [&](int i0, int n) {
+    Mat Fk = F0.block(i0,i0,n,n);
+    return Mat(Q.block(i0,i0,n,n) * XE.block(i0,i0,n,n) - Fk * Fk);
+  };
+  auto printOutside = [&](const char *tag, int label, int i0, int n) {
+    Mat Fk = F0.block(i0,i0,n,n), Ck = outside(i0, n), Qk = Q.block(i0,i0,n,n).inverse(), c;
+    std::vector<cplx> th, err = outsideError(Fk, Ck, Qk);
+    std::vector<std::string> kr;
+    lowTheta(Fk, th, c);
+    for (int a = 0; a < n; a++)
+      std::cout << GridLogMessage << "ERR" << tag << " " << label << " " << a << " " << th[a] << " " << err[a] << std::endl;
+    correctedTheta(Fk, Ck, Qk, th, kr);
+    for (int a = 0; a < n; a++)
+      std::cout << GridLogMessage << "THETAC" << tag << " " << label << " " << a << " " << th[a] << " " << kr[a] << std::endl;
+  };
 
   //////////////////////////////////////////////////////////////////////
   // 4. One doublet at a time
@@ -292,6 +373,7 @@ int main (int argc, char ** argv)
     std::cout << GridLogMessage << "DOUBLET " << n << " " << mu[n] << " " << gpp << " " << gmm << " " << gpm << " "
               << (realPair ? (gpp + gmm > 0 ? "real(lower+)" : "real(lower-)") : "complex") << " "
               << th[0] << " " << th[1] << std::endl;
+    printOutside("1", n, 2*n, 2);
   }
 
   //////////////////////////////////////////////////////////////////////
@@ -317,6 +399,7 @@ int main (int argc, char ** argv)
     for (int a = 0; a < n; a++) tt[a] = tr.eigenvalues()(a);
     std::sort(tt.begin(), tt.end(), [](cplx y, cplx z) { return std::abs(y) < std::abs(z); });
     for (int a = 0; a < n; a++) std::cout << GridLogMessage << "TRUNC " << K << " " << a << " " << tt[a] << std::endl;
+    printOutside("", K, 0, n);
   }
 
   std::cout << GridLogMessage << "Done" << std::endl;
