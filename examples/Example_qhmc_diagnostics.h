@@ -339,7 +339,8 @@ public:
           loc << ":" << w[top[i]] << ":" << lmin[top[i]] << ":" << lrank[top[i]];
         }
         std::cout << GridLogMessage << loc.str() << std::endl;
-        if ( S.DiagCoarseHerm ) CoarseHerm(traj,step,tag,k,u,lam,Pu[0],top);
+        if ( S.DiagCoarseHerm ) CoarseHerm(traj,step,tag,k,u,lam,Pu[0],
+                                           std::vector<int64_t>(top.begin(),top.begin()+10));
         if ( keep ) {
           CoarseLow.push_back(Pu[0]*(1.0/std::sqrt(norm2(Pu[0]))));
           CoarseLowTop.push_back(std::vector<int64_t>(top.begin(),top.begin()+10));
