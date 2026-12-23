@@ -20,6 +20,11 @@
       PV_s      : for PV_s = D(mass_s, M5_s), the scale alpha and residual of
                   PV_s^\dag M v ~ alpha mu v, one alpha pooled over the modes.
 
+    Finally the GEVP M psi = zeta PV psi in the span of the k lowest w_j, for k = 1, ..., Nk. On the
+    full space zeta are the eigenvalues of PV^{-1} M, so they are compared with mu_i. No solves:
+      PVdag  : <PV w_i, M w_j> c_j         = zeta <PV w_i, PV w_j> c_j
+      Gamma5 : <w_i, G5R5 M w_j> c_j       = zeta <w_i, G5R5 PV w_j> c_j     (Shamir only, --c 0)
+
     Usage :
       $ ./Example_pvdagm_evec_diag <Nk> <inFile> <runDir> --grid Lx.Ly.Lz.Lt --mpi ... [--Ls 16] [--mass 0.1]
             [--M5 1.8] [--b 1.5] [--c 0.5] [--evecDir <dir>] [--pv-mass 0.8,1.0,1.2] [--pv-M5 1.6,1.8,2.0]
@@ -40,6 +45,11 @@
                                        then `# pooled $n $mopt $rms_at_m $rms_at_mopt`.
       ${runDir}/PV_scan.txt          = `$mass_s $M5_s $n $alpha $rms_resid $min_resid $max_resid`
                                        per scanned PV_s (only with --pv-mass or --pv-M5).
+      ${runDir}/gevp.txt             = `$version $k $n $zeta $resid $bulk $i $dist` per line: n-th
+                                       solution psi in the span of the k lowest w_j,
+                                       resid = |M psi - zeta PV psi| / |PV psi|, bulk as above, i the
+                                       nearest converged mu_i and dist = |zeta - mu_i| / |mu_i|
+                                       (i = -1 if no v_i converged).
 
     Grid physics library, www.github.com/paboyle/Grid
 
@@ -63,6 +73,39 @@
 
 using namespace std;
 using namespace Grid;
+
+//////////////////////////////////////////////////////////////////////
+// Solve a c = zeta b c in the span of k vectors with Gram matrix g. The
+// basis is first orthonormalized with g, dropping directions whose
+// eigenvalue is below tol times the largest, since eigenvectors of a
+// non-normal operator can be nearly dependent. Columns of c are the
+// solutions in the original basis, sorted by |zeta|.
+//////////////////////////////////////////////////////////////////////
+static void solveGEVP(const Eigen::MatrixXcd &a, const Eigen::MatrixXcd &b, const Eigen::MatrixXcd &g,
+                      Eigen::VectorXcd &zeta, Eigen::MatrixXcd &c, RealD tol = 1e-12)
+{
+  Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> gs(g);
+  Eigen::VectorXd s = gs.eigenvalues();                   // ascending
+  int k = s.size(), n = 0;
+  while (n < k && s(k-1-n) > tol * s(k-1)) n++;
+  Eigen::MatrixXcd X = gs.eigenvectors().rightCols(n);
+  for (int i = 0; i < n; i++) X.col(i) /= std::sqrt(s(k-n+i));
+
+  Eigen::MatrixXcd ax = X.adjoint() * a * X;
+  Eigen::MatrixXcd bx = X.adjoint() * b * X;
+  Eigen::MatrixXcd h  = bx.fullPivLu().solve(ax);
+  Eigen::ComplexEigenSolver<Eigen::MatrixXcd> es(h);
+
+  std::vector<int> idx(n);
+  for (int i = 0; i < n; i++) idx[i] = i;
+  std::sort(idx.begin(), idx.end(), [&](int i, int j) { return std::abs(es.eigenvalues()(i)) < std::abs(es.eigenvalues()(j)); });
+  zeta.resize(n);
+  c.resize(k,n);
+  for (int i = 0; i < n; i++) {
+    zeta(i)  = es.eigenvalues()(idx[i]);
+    c.col(i) = X * es.eigenvectors().col(idx[i]);
+  }
+}
 
 int main (int argc, char ** argv)
 {
@@ -155,6 +198,7 @@ int main (int argc, char ** argv)
   sscan << std::setprecision(16);
   std::vector<ComplexD> mu(Nk);
   std::vector<RealD>    muResid(Nk);
+  std::vector<RealD>    wAbs(Nk);                         // |lambda_j|, to order the GEVP basis
 
   //////////////////////////////////////////////////////////////////////
   // PV^dag M eigenvectors
@@ -165,6 +209,7 @@ int main (int argc, char ** argv)
     Dpv.M (w[j], PVx);
     Dpv.Mdag(Mx, tmp);                                    // PV^dag M w
     ComplexD lambda = innerProduct(w[j], tmp) / nw;
+    wAbs[j]         = abs(lambda);
     RealD    resid  = std::sqrt(norm2(tmp - lambda * w[j]) / nw);
     RealD    bulk   = std::sqrt(norm2(Mx - PVx) / norm2(Mx));
     RealD    q      = norm2(PVx) / nw;
@@ -294,6 +339,85 @@ int main (int argc, char ** argv)
     }
   }
 
+  //////////////////////////////////////////////////////////////////////
+  // GEVP M psi = zeta PV psi in the span of the k lowest w_j. All norms come
+  // from the small matrices
+  //   g = <w_i, w_j>,  a = <PV w_i, M w_j>,  b = <PV w_i, PV w_j>,  d = <M w_i, M w_j>,
+  // so resid is only resolved down to about 1e-7. For Shamir also
+  //   ag = <w_i, G5R5 M w_j>,  bg = <w_i, G5R5 PV w_j>,
+  // both Hermitian, which makes the error in zeta second order.
+  //////////////////////////////////////////////////////////////////////
+  std::ostringstream sgevp;
+  sgevp << std::setprecision(16);
+  {
+    bool shamir = (c == 0.0);
+    std::vector<int> ord(Nk);
+    for (int j = 0; j < Nk; j++) ord[j] = j;
+    std::sort(ord.begin(), ord.end(), [&](int i, int j) { return wAbs[i] < wAbs[j]; });
+
+    std::vector<LatticeFermionD> Mw(Nk, LatticeFermionD(FGrid)), PVw(Nk, LatticeFermionD(FGrid));
+    for (int j = 0; j < Nk; j++) {
+      w[ord[j]] = w[ord[j]] * (1.0 / std::sqrt(norm2(w[ord[j]])));
+      Ddwf.M(w[ord[j]], Mw[j]);
+      Dpv.M (w[ord[j]], PVw[j]);
+    }
+
+    auto toStd = [](ComplexD z) { return std::complex<double>(real(z), imag(z)); };
+    Eigen::MatrixXcd g(Nk,Nk), a(Nk,Nk), b_(Nk,Nk), d(Nk,Nk), ag(Nk,Nk), bg(Nk,Nk);
+    for (int j = 0; j < Nk; j++) {
+      for (int i = 0; i < Nk; i++) {
+        g (i,j) = toStd(innerProduct(w[ord[i]], w[ord[j]]));
+        a (i,j) = toStd(innerProduct(PVw[i], Mw[j]));
+        b_(i,j) = toStd(innerProduct(PVw[i], PVw[j]));
+        d (i,j) = toStd(innerProduct(Mw[i],  Mw[j]));
+      }
+      if (shamir) {
+        G5R5(tmp, Mw[j]);
+        for (int i = 0; i < Nk; i++) ag(i,j) = toStd(innerProduct(w[ord[i]], tmp));
+        G5R5(tmp, PVw[j]);
+        for (int i = 0; i < Nk; i++) bg(i,j) = toStd(innerProduct(w[ord[i]], tmp));
+      }
+    }
+    if (shamir) {
+      std::cout << GridLogMessage << "GEVP Gamma5 Hermiticity defect: M " << (ag - ag.adjoint()).norm() / ag.norm()
+                << " PV " << (bg - bg.adjoint()).norm() / bg.norm() << std::endl;
+    } else {
+      std::cout << GridLogMessage << "GEVP Gamma5 version skipped: G5R5 M is Hermitian only for c = 0" << std::endl;
+    }
+
+    for (int ver = 0; ver < (shamir ? 2 : 1); ver++) {
+      std::string name = (ver == 0) ? "PVdag" : "Gamma5";
+      const Eigen::MatrixXcd &lhs = (ver == 0) ? a  : ag;
+      const Eigen::MatrixXcd &rhs = (ver == 0) ? b_ : bg;
+      for (int k = 1; k <= Nk; k++) {
+        Eigen::MatrixXcd ak = a.topLeftCorner(k,k), bk = b_.topLeftCorner(k,k), dk = d.topLeftCorner(k,k);
+        Eigen::MatrixXcd wk = dk - ak - ak.adjoint() + bk;             // <(M-PV) w_i, (M-PV) w_j>
+        Eigen::VectorXcd zeta;
+        Eigen::MatrixXcd cc;
+        solveGEVP(lhs.topLeftCorner(k,k), rhs.topLeftCorner(k,k), g.topLeftCorner(k,k), zeta, cc);
+        if (k == Nk) std::cout << GridLogMessage << "GEVP " << name << " basis " << k << " kept " << zeta.size() << std::endl;
+        for (int n = 0; n < (int)zeta.size(); n++) {
+          Eigen::VectorXcd x = cc.col(n);
+          std::complex<double> z = zeta(n);
+          double pp = std::real(x.dot(bk * x));                        // |PV psi|^2
+          double mm = std::real(x.dot(dk * x));                        // |M psi|^2
+          double rr = mm - 2.0 * std::real(std::conj(z) * x.dot(ak * x)) + std::norm(z) * pp;
+          double resid = std::sqrt(std::max(rr, 0.0) / pp);
+          double bulk  = std::sqrt(std::max(std::real(x.dot(wk * x)), 0.0) / mm);
+          int near = -1; double dist = 0;
+          for (int i = 0; i < Nk; i++) {
+            if (muResid[i] >= resTol) continue;
+            double r = std::abs(z - toStd(mu[i])) / std::abs(toStd(mu[i]));
+            if (near < 0 || r < dist) { near = i; dist = r; }
+          }
+          sgevp << name << " " << k << " " << n << " " << z << " " << resid << " " << bulk << " " << near << " " << dist << "\n";
+          if (k == Nk) std::cout << GridLogMessage << "GEVP " << name << " " << n << " zeta " << z << " resid " << resid
+                                 << " bulk " << bulk << " nearest mu_" << near << " rel dist " << dist << std::endl;
+        }
+      }
+    }
+  }
+
   if (FGrid->IsBoss()) {
     std::ofstream f1(runDir + "/PVdagM_evec_diag.txt"); f1 << sdag.str(); f1.close();
     std::ofstream f2(runDir + "/PVinvM_evec_diag.txt"); f2 << sinv.str(); f2.close();
@@ -302,6 +426,7 @@ int main (int argc, char ** argv)
     if (!pvMass.empty() || !pvM5.empty()) {
       std::ofstream f5(runDir + "/PV_scan.txt");        f5 << sscan.str(); f5.close();
     }
+    std::ofstream f6(runDir + "/gevp.txt");             f6 << sgevp.str(); f6.close();
     std::cout << GridLogMessage << "Wrote diagnostics to " << runDir << std::endl;
   }
 
