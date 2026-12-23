@@ -24,10 +24,13 @@
     full space zeta are the eigenvalues of PV^{-1} M, so they are compared with mu_i. No solves:
       PVdag  : <PV w_i, M w_j> c_j         = zeta <PV w_i, PV w_j> c_j
       Gamma5 : <w_i, G5R5 M w_j> c_j       = zeta <w_i, G5R5 PV w_j> c_j     (Shamir only, --c 0)
+    With --refine n it is repeated after each of n steps w_j -> (PV^dag M)^{-1} PV^dag PV w_j = M^{-1} PV w_j,
+    which is inverse iteration for PV^{-1} M: one solve per vector per step, by CG on M^dag M.
 
     Usage :
       $ ./Example_pvdagm_evec_diag <Nk> <inFile> <runDir> --grid Lx.Ly.Lz.Lt --mpi ... [--Ls 16] [--mass 0.1]
             [--M5 1.8] [--b 1.5] [--c 0.5] [--evecDir <dir>] [--pv-mass 0.8,1.0,1.2] [--pv-M5 1.6,1.8,2.0]
+            [--refine 0] [--refine-tol 1e-10]
 
       Nk      = Number of eigenvectors in each subspace file.
       inFile  = Gauge configuration to read in (NERSC format).
@@ -36,6 +39,8 @@
       --M5, --b, --c = Kernel parameters; must match the run that wrote the eigenvectors (Shamir: --b 1 --c 0).
       --evecDir      = (Optional) directory holding PVdagM_evecs and PVinvM_evecs, e.g. the --evecDir of the
                        spectrum run (its M5_<M5> subdirectory). The text output still goes to runDir.
+      --refine       = (Optional) number of refinement steps of the GEVP basis. Default 0, no solves.
+      --refine-tol   = (Optional) CG tolerance of the refinement solves, on the M^dag M residual.
 
     Output:
       ${runDir}/PVdagM_evec_diag.txt = `$j $lambda $resid $bulk $q` per line.
@@ -50,6 +55,8 @@
                                        resid = |M psi - zeta PV psi| / |PV psi|, bulk as above, i the
                                        nearest converged mu_i and dist = |zeta - mu_i| / |mu_i|
                                        (i = -1 if no v_i converged).
+      ${runDir}/gevp_refine<r>.txt   = the same after r = 1, ..., n refinement steps (only with --refine n).
+                                       The k lowest w_j are always ordered by the original |lambda_j|.
 
     Grid physics library, www.github.com/paboyle/Grid
 
@@ -147,6 +154,18 @@ int main (int argc, char ** argv)
   // Directory holding PVdagM_evecs and PVinvM_evecs (e.g. on a staging disk); the text output still goes to runDir
   std::string evecDir = runDir;
   if (GridCmdOptionExists(argv,argv+argc,"--evecDir")) evecDir = GridCmdOptionPayload(argv,argv+argc,"--evecDir");
+
+  // Refinement steps w -> M^{-1} PV w of the GEVP basis, and the CG tolerance of those solves
+  int   nRefine   = 0;
+  RealD refineTol = 1e-10;
+  if (GridCmdOptionExists(argv,argv+argc,"--refine")) {
+    std::string arg = GridCmdOptionPayload(argv,argv+argc,"--refine");
+    GridCmdOptionInt(arg,nRefine);
+  }
+  if (GridCmdOptionExists(argv,argv+argc,"--refine-tol")) {
+    std::string arg = GridCmdOptionPayload(argv,argv+argc,"--refine-tol");
+    GridCmdOptionFloat(arg,refineTol);
+  }
 
   // PV mass and PV M5 values to scan (comma separated); each with the other at its default
   std::vector<RealD> pvMass, pvM5;
@@ -346,10 +365,33 @@ int main (int argc, char ** argv)
   // so resid is only resolved down to about 1e-7. For Shamir also
   //   ag = <w_i, G5R5 M w_j>,  bg = <w_i, G5R5 PV w_j>,
   // both Hermitian, which makes the error in zeta second order.
+  //
+  // Step r > 0 first replaces every w_j by M^{-1} PV w_j, solved as
+  // M^dag M x = M^dag PV w_j. This multiplies a component of w_j along a
+  // PV^{-1} M eigenvector by 1/mu, so the mu = 1 vectors are damped relative
+  // to the low modes.
   //////////////////////////////////////////////////////////////////////
-  std::ostringstream sgevp;
-  sgevp << std::setprecision(16);
-  {
+  MdagMLinearOperator<MobiusFermionD, LatticeFermionD> MdagM(Ddwf);
+  ConjugateGradient<LatticeFermionD> RefineCG(refineTol, 10000);
+  for (int r = 0; r <= nRefine; r++) {
+    std::string tag = (r == 0) ? "" : "refine " + std::to_string(r) + " ";
+    std::ostringstream sgevp;
+    sgevp << std::setprecision(16);
+
+    if (r > 0) {
+      for (int j = 0; j < Nk; j++) {
+        Dpv.M(w[j], PVx);
+        Ddwf.Mdag(PVx, tmp);
+        LatticeFermionD x(FGrid);
+        x = Zero();
+        RefineCG(MdagM, tmp, x);
+        Ddwf.M(x, Mx);
+        std::cout << GridLogMessage << "GEVP " << tag << "w_" << j << " CG iterations " << RefineCG.IterationsToComplete
+                  << " |M x - PV w| / |PV w| " << std::sqrt(norm2(Mx - PVx) / norm2(PVx)) << std::endl;
+        w[j] = x;
+      }
+    }
+
     bool shamir = (c == 0.0);
     std::vector<int> ord(Nk);
     for (int j = 0; j < Nk; j++) ord[j] = j;
@@ -379,7 +421,7 @@ int main (int argc, char ** argv)
       }
     }
     if (shamir) {
-      std::cout << GridLogMessage << "GEVP Gamma5 Hermiticity defect: M " << (ag - ag.adjoint()).norm() / ag.norm()
+      std::cout << GridLogMessage << "GEVP " << tag << "Gamma5 Hermiticity defect: M " << (ag - ag.adjoint()).norm() / ag.norm()
                 << " PV " << (bg - bg.adjoint()).norm() / bg.norm() << std::endl;
     } else {
       std::cout << GridLogMessage << "GEVP Gamma5 version skipped: G5R5 M is Hermitian only for c = 0" << std::endl;
@@ -395,7 +437,7 @@ int main (int argc, char ** argv)
         Eigen::VectorXcd zeta;
         Eigen::MatrixXcd cc;
         solveGEVP(lhs.topLeftCorner(k,k), rhs.topLeftCorner(k,k), g.topLeftCorner(k,k), zeta, cc);
-        if (k == Nk) std::cout << GridLogMessage << "GEVP " << name << " basis " << k << " kept " << zeta.size() << std::endl;
+        if (k == Nk) std::cout << GridLogMessage << "GEVP " << tag << name << " basis " << k << " kept " << zeta.size() << std::endl;
         for (int n = 0; n < (int)zeta.size(); n++) {
           Eigen::VectorXcd x = cc.col(n);
           std::complex<double> z = zeta(n);
@@ -411,10 +453,15 @@ int main (int argc, char ** argv)
             if (near < 0 || r < dist) { near = i; dist = r; }
           }
           sgevp << name << " " << k << " " << n << " " << z << " " << resid << " " << bulk << " " << near << " " << dist << "\n";
-          if (k == Nk) std::cout << GridLogMessage << "GEVP " << name << " " << n << " zeta " << z << " resid " << resid
+          if (k == Nk) std::cout << GridLogMessage << "GEVP " << tag << name << " " << n << " zeta " << z << " resid " << resid
                                  << " bulk " << bulk << " nearest mu_" << near << " rel dist " << dist << std::endl;
         }
       }
+    }
+
+    if (FGrid->IsBoss()) {
+      std::string fname = (r == 0) ? "/gevp.txt" : "/gevp_refine" + std::to_string(r) + ".txt";
+      std::ofstream f6(runDir + fname); f6 << sgevp.str(); f6.close();
     }
   }
 
@@ -426,7 +473,6 @@ int main (int argc, char ** argv)
     if (!pvMass.empty() || !pvM5.empty()) {
       std::ofstream f5(runDir + "/PV_scan.txt");        f5 << sscan.str(); f5.close();
     }
-    std::ofstream f6(runDir + "/gevp.txt");             f6 << sgevp.str(); f6.close();
     std::cout << GridLogMessage << "Wrote diagnostics to " << runDir << std::endl;
   }
 
