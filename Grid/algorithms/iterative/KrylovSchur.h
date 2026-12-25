@@ -348,6 +348,7 @@ class KrylovSchur {
 
   public:
     bool doEvalCheck = false;
+    bool doDecompCheck = true;              // checkKSDecomposition at every restart: diagnostic only, costs Nk extra matvecs
 
     KrylovSchur(LinearOperatorBase<Field> &_Linop, GridBase *_Grid, RealD _Tolerance, RitzFilter filter = EvalReSmall)
       : Linop(_Linop), Grid(_Grid), Tolerance(_Tolerance), ritzFilter(filter), u(_Grid), MaxIter(-1), Nm(-1), Nk(-1), Nstop (-1),
@@ -439,7 +440,7 @@ class KrylovSchur {
 
         std::cout << GridLogDebug << "Rayleigh after truncation: " << std::endl << Rayleigh << std::endl;
 
-        checkKSDecomposition();
+        if (doDecompCheck) checkKSDecomposition();
 
         // Compute eigensystem of Rayleigh. Note the eigenvectors correspond to the sorted eigenvalues.
         computeEigensystem(Rayleigh);
@@ -542,7 +543,7 @@ class KrylovSchur {
         beta_k = gamma;
         u= uhat;
 
-        checkKSDecomposition();
+        if (doDecompCheck) checkKSDecomposition();
         computeEigensystem(Rayleigh);
         std::cout << GridLogMessage << "Eigenvalues (first Nk sorted): " << std::endl << evals << std::endl;
 
