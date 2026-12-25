@@ -36,13 +36,26 @@
        which is the error estimate. The solutions of the full equation are the corrected theta.
        One more solve per vector: eta x = PV^{-1} Gamma x.
 
+    7. Measured eigenvectors (--evecs). For each PV^\dag M eigenvector R in the file, |R| = 1, no solves:
+         p_n = |<n,+|R>|^2 + |<n,-|R>|^2 ,   the weight of R in doublet n;   W_K = sum_{n<K} p_n .
+       The approximation with K doublets keeps the part W_K of R. rho is as in 5, with the measured R and R':
+         rho = 1/(1 + (1-m) dln(theta)/dm)   exactly.
+
     Usage:
       Example_pvdagm_doublets <config> <outfile> --grid ... --mpi ... [--Ls 32] [--mass 0.1] [--M5 1.4]
         [--Ndoub 12] [--Nk 24] [--Nm 80] [--resid 1e-9] [--maxit 1000]
         [--cheby-lo 0.1] [--cheby-hi 70] [--cheby-order 61] [--cg-tol 1e-10] [--cg-maxit 20000]
+        [--evecs <file>] [--Nev 20] [--no-solves]
+      --evecs     = (Optional) PV^\dag M eigenvectors written by saveSubspace, e.g. PVdagM_evecs of
+                    Example_pvinv_vs_pvdagm_spec at the same Ls, mass, M5 with --b 1 --c 0.
+      --Nev       = Number of vectors in that file.
+      --no-solves = Stop after the --evecs part: no M or PV solves, and <outfile> is not written.
 
     Log:
       LEVEL   n mu chi |PV^dag PV v - mu v|          chi = <phi|g5|phi>
+      EVEC    j theta resid q rho dpair W              resid = |A R - theta R|, q = |PV R|^2, W = W_Ndoub,
+                                                     dpair = |theta(R') - theta^*|/|theta|: rho needs it small
+      WEIGHT  j n p_n
       SOLVE   j |A x - v|
       HERM    |X - X^dag|/|X|, X = F0 Q
       DOUBLET n mu g++ g-- |g+-| type theta1 theta2
@@ -72,6 +85,7 @@
     /*  END LEGAL */
 
 #include <Grid/Grid.h>
+#include <Grid/algorithms/multigrid/MultiGridIO.h>
 
 using namespace std;
 using namespace Grid;
@@ -187,6 +201,11 @@ int main (int argc, char ** argv)
   optInt ("--cheby-order", chebyOrder);
   optReal("--cg-tol", cgTol);
   optInt ("--cg-maxit", cgMaxIt);
+  std::string evecFile = "";                            // measured PV^dag M eigenvectors
+  int  Nev      = 20;
+  if (GridCmdOptionExists(argv,argv+argc,"--evecs")) evecFile = GridCmdOptionPayload(argv,argv+argc,"--evecs");
+  optInt ("--Nev", Nev);
+  bool noSolves = GridCmdOptionExists(argv,argv+argc,"--no-solves");
 
   GRID_ASSERT(Ndoub <= Nk && Nk < Nm);
   GRID_ASSERT(chebyOrder >= 2);   // Chebyshev::Init exits for order < 2
@@ -267,6 +286,48 @@ int main (int argc, char ** argv)
   }
   evec.clear();
   evec.shrink_to_fit();
+
+  //////////////////////////////////////////////////////////////////////
+  // 7. Measured eigenvectors: weight in each doublet, and rho
+  //////////////////////////////////////////////////////////////////////
+  if (evecFile != "") {
+    std::vector<FermionField> R(Nev, FGrid);
+    std::cout << GridLogMessage << "Loading " << evecFile << std::endl;
+    loadSubspace(R, evecFile);
+    std::vector<cplx>  th(Nev);
+    std::vector<RealD> res(Nev), q(Nev);
+    for (int j = 0; j < Nev; j++) {
+      R[j] = R[j] * (1.0 / std::sqrt(norm2(R[j])));
+      Ddwf.M(R[j], Mv);
+      Dpv.Mdag(Mv, t5);                                 // A R
+      th[j]  = dot(R[j], t5);
+      t5     = t5 - ComplexD(th[j].real(), th[j].imag()) * R[j];
+      res[j] = std::sqrt(norm2(t5));
+      Dpv.M(R[j], PVv);
+      q[j]   = norm2(PVv);
+    }
+    for (int j = 0; j < Nev; j++) {
+      int b = j;                                        // index of theta^*, j itself for real theta
+      for (int k = 0; k < Nev; k++) if (std::abs(th[k] - std::conj(th[j])) < std::abs(th[b] - std::conj(th[j]))) b = k;
+      Ddwf.M(R[j], t5);  G5R5(Mv,  t5);
+      Dpv.M (R[j], t5);  G5R5(PVv, t5);
+      cplx  rho   = dot(R[b], Mv) / dot(R[b], PVv);
+      RealD dpair = std::abs(th[b] - std::conj(th[j])) / std::abs(th[j]);
+      RealD W     = 0.0;
+      for (int n = 0; n < Ndoub; n++) {
+        RealD pn = std::norm(dot(v[2*n], R[j])) + std::norm(dot(v[2*n+1], R[j]));
+        W += pn;
+        std::cout << GridLogMessage << "WEIGHT " << j << " " << n << " " << pn << std::endl;
+      }
+      std::cout << GridLogMessage << "EVEC " << j << " " << th[j] << " " << res[j] << " " << q[j] << " " << rho
+                << " " << dpair << " " << W << std::endl;
+    }
+  }
+  if (noSolves) {
+    std::cout << GridLogMessage << "Done" << std::endl;
+    Grid_finalize();
+    return 0;
+  }
 
   //////////////////////////////////////////////////////////////////////
   // 2, 3. Solves and small matrices
