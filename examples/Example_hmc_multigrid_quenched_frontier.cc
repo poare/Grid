@@ -58,6 +58,10 @@ Author: Patrick Oare
 //                    site: it is shaped to |v(x)| site by site, so the kick is
 //                    about RefreshKick relative to v everywhere, walls included.
 //                    Each solve logs QHMC-SPROFILE, the basis norm per s slice.
+//                    RefreshGroup n > 0 (rolling refresh): each update gives the
+//                    full refresh above, noise included, to the next n vectors in
+//                    turn, and RefreshRestPasses passes of RefreshRestMaxOuter
+//                    restarts, without noise, to the others (QHMC-ROLLING).
 //   Mode perturbative  the first-order update v -> v - w, (Q A Q) w = Q dA v,
 //                    with dA = A(U) - A(U at the last update) and Q the
 //                    projector off the basis: mrhs GCR in batches of CorrNrhs,
@@ -301,6 +305,12 @@ int main (int argc, char ** argv)
   //   BlockRepairVectors  fresh vectors, and the most directions replaced per block (default 2)
   //   BlockRepairSource   0: MG sweeps f <- (1 - M A) f from noise; 1: Krylov inverse iteration from noise
   //   BlockRepairRounds   the sweeps (source 0) or inverse-iteration rounds (source 1) (default 3)
+  //   RefreshGroup      Mode refresh: n > 0 kicks and fully refreshes only n vectors per update,
+  //                     the next n in index order, wrapping round; n divides the basis size, so each
+  //                     vector gets it every NBASIS/n updates; 0: every vector (default)
+  //   RefreshRestPasses   RefreshGroup: passes on the other vectors, without the kick; 0 leaves them alone (default 3)
+  //   RefreshRestMaxOuter RefreshGroup: restarts of GCR(10,10) in each of those passes (default 1)
+  int RefreshGroup = 0, RefreshRestPasses = 3, RefreshRestMaxOuter = 1;
   int TwinUpdate = 0, TwinBaseline = 0, TwinBaselineEvery = 1, SolveMGEvery = 1, CorrIterations = 0, CorrProjectEnds = 0;
   int CorrBlockProject = 0, KillAfterCaps = 0, CorrFineNstep = 0, CorrOrthonormalize = 0, CorrCompare = 0;
   int DiagCoarseEig = 0, DiagCoarseEigRestarts = 40, DiagCoarseEigHarmonic = 0;
@@ -335,7 +345,10 @@ int main (int argc, char ** argv)
                                                              {"DiagCoarseEigHarmonic",&DiagCoarseEigHarmonic},
                                                              {"BlockRepairVectors",&BlockRepairVectors},
                                                              {"BlockRepairSource",&BlockRepairSource},
-                                                             {"BlockRepairRounds",&BlockRepairRounds}});
+                                                             {"BlockRepairRounds",&BlockRepairRounds},
+                                                             {"RefreshGroup",&RefreshGroup},
+                                                             {"RefreshRestPasses",&RefreshRestPasses},
+                                                             {"RefreshRestMaxOuter",&RefreshRestMaxOuter}});
         for(auto &o : optional) if ( RD.push(o.first) ) { RD.pop(); read(RD,o.first,*o.second); }
         if ( RD.push("BlockRepairTau") ) { RD.pop(); read(RD,"BlockRepairTau",BlockRepairTau); }
         if ( RD.push("DiagCoarseEigTol") ) { RD.pop(); read(RD,"DiagCoarseEigTol",DiagCoarseEigTol); }
@@ -361,6 +374,9 @@ int main (int argc, char ** argv)
     for(int d=1;d<P.DiagTestRounds.size();d++) GRID_ASSERT( P.DiagTestRounds[d]>P.DiagTestRounds[d-1] );
     // The twin refreshes each vector on its own, which is the run's refresh only without RefreshOrthonormalise
     GRID_ASSERT( !TwinUpdate || (P.Mode=="refresh" && P.RefreshKick>0.0 && P.DiagReference==2 && !P.RefreshOrthonormalise) );
+    // A group's refresh does not orthonormalise and has no twin
+    GRID_ASSERT( RefreshGroup>=0 && (!RefreshGroup || (P.Mode=="refresh" && NBASIS%RefreshGroup==0 && !P.RefreshOrthonormalise && !TwinUpdate)) );
+    GRID_ASSERT( RefreshRestPasses>=0 && RefreshRestMaxOuter>=1 );
     GRID_ASSERT( !TwinBaseline || (TwinUpdate && TwinBaseline<=NBASIS && TwinBaselineEvery>=1) );
     GRID_ASSERT( SolveMGEvery>=1 );
     GRID_ASSERT( CorrIterations>=0 && (!CorrIterations || (P.Mode=="perturbative" && P.CorrPrecon=="mg")) );
@@ -387,6 +403,7 @@ int main (int argc, char ** argv)
               << " CorrCompare " << CorrCompare << " DiagCoarseEig " << DiagCoarseEig
               << " DiagCoarseEigRestarts " << DiagCoarseEigRestarts << " DiagCoarseEigTol " << DiagCoarseEigTol
               << " DiagCoarseEigHarmonic " << DiagCoarseEigHarmonic
+              << " RefreshGroup " << RefreshGroup << " RefreshRestPasses " << RefreshRestPasses << " RefreshRestMaxOuter " << RefreshRestMaxOuter
               << " BlockRepairTau " << BlockRepairTau << " BlockRepairVectors " << BlockRepairVectors
               << " BlockRepairSource " << BlockRepairSource << " BlockRepairRounds " << BlockRepairRounds << std::endl;
   }
@@ -1557,6 +1574,7 @@ int main (int argc, char ** argv)
               << " sin_gap_list " << BasisList(gap) << std::endl;
     return steps;
   };
+  int group_first = 0;        // RefreshGroup: first vector of the next group to get the full refresh
   int consecutive_caps = 0;   // KillAfterCaps: force solves in a row that hit the outer cap
   auto SolveAtU = [&](int traj,int step,RealD t_MD)
   {
@@ -1700,6 +1718,39 @@ int main (int argc, char ** argv)
           TwinVersion = DiagBasisVersion+1;                            // the basis after this update
           t_twin += usecond();
           t_overlap += t_twin;
+        } else if ( RefreshGroup ) {
+          // Rolling refresh.  Vectors are refreshed independently, so the order of the two parts does not matter.
+          std::vector<LatticeFermionD> &V = Coarsening.rawNull;
+          const int b0 = group_first, b1 = group_first+RefreshGroup;
+          RealD t_group = 0.0, t_rest = 0.0;
+          auto Pass = [&](const std::string &part,int p) {
+            std::cout << GridLogMessage << "QHMC-ROLLING traj " << traj << " step " << step << " part " << part << " pass " << p+1
+                      << " group_first " << b0 << " group_size " << RefreshGroup << std::endl;
+          };
+          t_group -= usecond();
+          if ( P.RefreshKick>0.0 ) {
+            LatticeFermionD eta(FGrid);
+            for(int b=b0;b<b1;b++) KickVector(V[b],eta,RNGkick,P.RefreshKick,site);
+          }
+          for(int p=0;p<P.RefreshPasses;p++){
+            Pass("group",p);
+            steps = RefineBasisGCR(V,CountedPVdagM,RefreshGroup,P.RefreshTol,P.RefreshMaxOuter,b0);
+          }
+          t_group += usecond();
+          t_rest  -= usecond();
+          std::vector<int> rest;
+          for(int p=0;p<RefreshRestPasses;p++){
+            Pass("rest",p);
+            rest = RefineBasisGCR(V,CountedPVdagM,b0,P.RefreshTol,RefreshRestMaxOuter,0);
+            std::vector<int> after = RefineBasisGCR(V,CountedPVdagM,NBASIS-b1,P.RefreshTol,RefreshRestMaxOuter,b1);
+            rest.insert(rest.end(),after.begin(),after.end());
+          }
+          t_rest += usecond();
+          steps.insert(steps.end(),rest.begin(),rest.end());          // update_steps: the last pass's mean over the vectors refreshed
+          std::cout << GridLogMessage << "QHMC-ROLLING-TIME traj " << traj << " step " << step << " group_seconds " << t_group/1.0e6
+                    << " rest_seconds " << t_rest/1.0e6 << std::endl;
+          group_first = b1%NBASIS;
+          if ( overlap ) Overlap("rolling");
         } else {
           for(int p=0;p<P.RefreshPasses;p++){
             if ( p==0 && P.RefreshKick>0.0 ) {

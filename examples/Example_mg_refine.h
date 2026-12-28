@@ -21,13 +21,14 @@ NAMESPACE_BEGIN(Grid);
 // near-null space of the updated operator. The structure mirrors the inner
 // loop of Aggregation::CreateSubspaceGCR, but seeded with the old vector
 // instead of fresh noise, and with a much smaller iteration budget.
-// Returns the GCR steps taken for each vector.
+// Refreshes the nn vectors starting at index b0, and returns the GCR steps
+// taken for each of them.
 //////////////////////////////////////////////////////////////////////////////
 template<class Field>
 std::vector<int> RefineBasisGCR(std::vector<Field> &V,
 		       LinearOperatorBase<Field> &DiracOp,
 		       int nn,
-		       RealD tol, int maxouter)
+		       RealD tol, int maxouter, int b0=0)
 {
   RealD scale;
   TrivialPrecon<Field> simple;
@@ -38,7 +39,8 @@ std::vector<int> RefineBasisGCR(std::vector<Field> &V,
   Field Mn(V[0].Grid());
   std::vector<int> steps(nn);
 
-  for(int b=0;b<nn;b++){
+  GRID_ASSERT( b0>=0 && b0+nn<=(int)V.size() );
+  for(int b=b0;b<b0+nn;b++){
     scale = std::pow(norm2(V[b]),-0.5);
     src   = V[b]*scale;
 
@@ -47,7 +49,7 @@ std::vector<int> RefineBasisGCR(std::vector<Field> &V,
 
     guess = Zero();
     GCR(src,guess);
-    steps[b] = GCR.Steps();
+    steps[b-b0] = GCR.Steps();
 
     scale = std::pow(norm2(guess),-0.5);
     V[b] = guess*scale;
