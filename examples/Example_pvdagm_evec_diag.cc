@@ -13,6 +13,7 @@
             bulk, q  as above
             rho      = <v, PV^\dag M v> / <v, v>         (= mu q up to the residual)
       O_ij = |<v_i, w_j>| / (|v_i| |w_j|)
+      s_j  = |P w_j|^2 / |w_j|^2, P the orthogonal projector onto the span of the converged v_i
 
     Then two fits over the converged v_i, asking how well PV^\dag stands in for PV^{-1}:
       mass of D : the m' minimising |PV^\dag D(m') v - mu v| / |mu v|, in closed form
@@ -20,7 +21,7 @@
       PV_s      : for PV_s = D(mass_s, M5_s), the scale alpha and residual of
                   PV_s^\dag M v ~ alpha mu v, one alpha pooled over the modes.
 
-    Finally the GEVP M psi = zeta PV psi in the span of the k lowest w_j, for k = 1, ..., Nk. On the
+    Finally the GEVP M psi = zeta PV psi in the span of the k lowest w_j, for k = 1, ..., Nw. On the
     full space zeta are the eigenvalues of PV^{-1} M, so they are compared with mu_i. No solves:
       PVdag  : <PV w_i, M w_j> c_j         = zeta <PV w_i, PV w_j> c_j
       Gamma5 : <w_i, G5R5 M w_j> c_j       = zeta <w_i, G5R5 PV w_j> c_j     (Shamir only, --c 0)
@@ -29,23 +30,26 @@
 
     Usage :
       $ ./Example_pvdagm_evec_diag <Nk> <inFile> <runDir> --grid Lx.Ly.Lz.Lt --mpi ... [--Ls 16] [--mass 0.1]
-            [--M5 1.8] [--b 1.5] [--c 0.5] [--evecDir <dir>] [--pv-mass 0.8,1.0,1.2] [--pv-M5 1.6,1.8,2.0]
+            [--M5 1.8] [--b 1.5] [--c 0.5] [--evecDir <dir>] [--pvdagDir <dir>] [--Nw <n>] [--pv-mass 0.8,1.0,1.2] [--pv-M5 1.6,1.8,2.0]
             [--refine 0] [--refine-tol 1e-10]
 
-      Nk      = Number of eigenvectors in each subspace file.
+      Nk      = Number of eigenvectors to read from each subspace file (from PVinvM_evecs only, with --Nw).
       inFile  = Gauge configuration to read in (NERSC format).
       runDir  = Output directory of Example_pvinv_vs_pvdagm_spec for one M5 (with its --M5, the M5_<M5>
                 subdirectory); holds PVdagM_evecs and PVinvM_evecs unless --evecDir is given.
       --M5, --b, --c = Kernel parameters; must match the run that wrote the eigenvectors (Shamir: --b 1 --c 0).
       --evecDir      = (Optional) directory holding PVdagM_evecs and PVinvM_evecs, e.g. the --evecDir of the
                        spectrum run (its M5_<M5> subdirectory). The text output still goes to runDir.
+      --pvdagDir     = (Optional) directory holding PVdagM_evecs, if it comes from another run. Default evecDir.
+      --Nw           = (Optional) number of w_j to read from PVdagM_evecs. Default Nk.
       --refine       = (Optional) number of refinement steps of the GEVP basis. Default 0, no solves.
       --refine-tol   = (Optional) CG tolerance of the refinement solves, on the M^dag M residual.
 
     Output:
       ${runDir}/PVdagM_evec_diag.txt = `$j $lambda $resid $bulk $q` per line.
       ${runDir}/PVinvM_evec_diag.txt = `$i $mu $resid $bulk $q $rho` per line.
-      ${runDir}/evec_overlaps.txt    = Nk x Nk matrix O_ij, row i = v_i, column j = w_j.
+      ${runDir}/evec_overlaps.txt    = Nk x Nw matrix O_ij, row i = v_i, column j = w_j.
+      ${runDir}/PVinvM_span.txt      = `$j $lambda $s` per line, after `# span of $n converged v_i`.
       ${runDir}/D_mass_fit.txt       = `$i $mu $muresid $mopt $resid_at_m $resid_at_mopt` per line,
                                        then `# pooled $n $mopt $rms_at_m $rms_at_mopt`.
       ${runDir}/PV_scan.txt          = `$mass_s $M5_s $n $alpha $rms_resid $min_resid $max_resid`
@@ -155,6 +159,15 @@ int main (int argc, char ** argv)
   std::string evecDir = runDir;
   if (GridCmdOptionExists(argv,argv+argc,"--evecDir")) evecDir = GridCmdOptionPayload(argv,argv+argc,"--evecDir");
 
+  // PVdagM_evecs may come from another run, with its own number of vectors
+  std::string pvdagDir = evecDir;
+  int         Nw       = Nk;
+  if (GridCmdOptionExists(argv,argv+argc,"--pvdagDir")) pvdagDir = GridCmdOptionPayload(argv,argv+argc,"--pvdagDir");
+  if (GridCmdOptionExists(argv,argv+argc,"--Nw")) {
+    std::string arg = GridCmdOptionPayload(argv,argv+argc,"--Nw");
+    GridCmdOptionInt(arg,Nw);
+  }
+
   // Refinement steps w -> M^{-1} PV w of the GEVP basis, and the CG tolerance of those solves
   int   nRefine   = 0;
   RealD refineTol = 1e-10;
@@ -201,33 +214,36 @@ int main (int argc, char ** argv)
   //////////////////////////////////////////////////////////////////////
   // Load both subspaces (collective)
   //////////////////////////////////////////////////////////////////////
-  std::vector<LatticeFermionD> w(Nk, LatticeFermionD(FGrid));   // PV^dag M
+  std::vector<LatticeFermionD> w(Nw, LatticeFermionD(FGrid));   // PV^dag M
   std::vector<LatticeFermionD> v(Nk, LatticeFermionD(FGrid));   // PV^-1 M
-  std::cout << GridLogMessage << "Loading " << evecDir << "/PVdagM_evecs" << std::endl;
-  loadSubspace(w, evecDir + "/PVdagM_evecs");
+  std::cout << GridLogMessage << "Loading " << pvdagDir << "/PVdagM_evecs" << std::endl;
+  loadSubspace(w, pvdagDir + "/PVdagM_evecs");
   std::cout << GridLogMessage << "Loading " << evecDir << "/PVinvM_evecs" << std::endl;
   loadSubspace(v, evecDir + "/PVinvM_evecs");
 
   LatticeFermionD Mx(FGrid), PVx(FGrid), tmp(FGrid);
-  std::ostringstream sdag, sinv, sovl, smass, sscan;
+  std::ostringstream sdag, sinv, sovl, sspan, smass, sscan;
   sdag  << std::setprecision(16);
   sinv  << std::setprecision(16);
   sovl  << std::setprecision(16);
+  sspan << std::setprecision(16);
   smass << std::setprecision(16);
   sscan << std::setprecision(16);
   std::vector<ComplexD> mu(Nk);
   std::vector<RealD>    muResid(Nk);
-  std::vector<RealD>    wAbs(Nk);                         // |lambda_j|, to order the GEVP basis
+  std::vector<ComplexD> wLam(Nw);
+  std::vector<RealD>    wAbs(Nw);                         // |lambda_j|, to order the GEVP basis
 
   //////////////////////////////////////////////////////////////////////
   // PV^dag M eigenvectors
   //////////////////////////////////////////////////////////////////////
-  for (int j = 0; j < Nk; j++) {
+  for (int j = 0; j < Nw; j++) {
     RealD    nw     = norm2(w[j]);
     Ddwf.M(w[j], Mx);
     Dpv.M (w[j], PVx);
     Dpv.Mdag(Mx, tmp);                                    // PV^dag M w
     ComplexD lambda = innerProduct(w[j], tmp) / nw;
+    wLam[j]         = lambda;
     wAbs[j]         = abs(lambda);
     RealD    resid  = std::sqrt(norm2(tmp - lambda * w[j]) / nw);
     RealD    bulk   = std::sqrt(norm2(Mx - PVx) / norm2(Mx));
@@ -352,9 +368,41 @@ int main (int argc, char ** argv)
   // Overlaps |<v_i, w_j>|, normalized
   //////////////////////////////////////////////////////////////////////
   for (int i = 0; i < Nk; i++) {
-    for (int j = 0; j < Nk; j++) {
+    for (int j = 0; j < Nw; j++) {
       RealD o = abs(innerProduct(v[i], w[j])) / std::sqrt(norm2(v[i]) * norm2(w[j]));
-      sovl << o << (j == Nk - 1 ? "\n" : " ");
+      sovl << o << (j == Nw - 1 ? "\n" : " ");
+    }
+  }
+
+  //////////////////////////////////////////////////////////////////////
+  // Weight of w_j in the span of the converged v_i, s = x^dag G^{-1} x / |w|^2
+  // with G = <v_i, v_k> and x_i = <v_i, w_j>. The v_i are not orthogonal, so
+  // this is not the sum of O_ij^2. A w_j that mixes several v_i has a large s
+  // but no large O_ij.
+  //////////////////////////////////////////////////////////////////////
+  {
+    std::vector<int> conv;
+    for (int i = 0; i < Nk; i++) if (muResid[i] < resTol) conv.push_back(i);
+    int nc = conv.size();
+    sspan << "# span of " << nc << " converged v_i\n";
+    if (nc > 0) {
+      auto toStd = [](ComplexD z) { return std::complex<double>(real(z), imag(z)); };
+      Eigen::MatrixXcd G(nc,nc);
+      std::vector<RealD> nv(nc);
+      for (int i = 0; i < nc; i++) nv[i] = std::sqrt(norm2(v[conv[i]]));
+      for (int i = 0; i < nc; i++)
+        for (int k = 0; k < nc; k++) G(i,k) = toStd(innerProduct(v[conv[i]], v[conv[k]])) / (nv[i] * nv[k]);
+      Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> gs(G);
+      std::cout << GridLogMessage << "PVinvM span of " << nc << " modes, Gram eigenvalues " << gs.eigenvalues()(0)
+                << " to " << gs.eigenvalues()(nc-1) << std::endl;
+      Eigen::LDLT<Eigen::MatrixXcd> Ginv(G);
+      for (int j = 0; j < Nw; j++) {
+        Eigen::VectorXcd x(nc);
+        for (int i = 0; i < nc; i++) x(i) = toStd(innerProduct(v[conv[i]], w[j])) / nv[i];
+        RealD s = std::real(x.dot(Ginv.solve(x))) / norm2(w[j]);
+        std::cout << GridLogMessage << "PVdagM w_" << j << " lambda " << wLam[j] << " weight in PVinvM span " << s << std::endl;
+        sspan << j << " " << wLam[j] << " " << s << "\n";
+      }
     }
   }
 
@@ -379,7 +427,7 @@ int main (int argc, char ** argv)
     sgevp << std::setprecision(16);
 
     if (r > 0) {
-      for (int j = 0; j < Nk; j++) {
+      for (int j = 0; j < Nw; j++) {
         Dpv.M(w[j], PVx);
         Ddwf.Mdag(PVx, tmp);
         LatticeFermionD x(FGrid);
@@ -393,21 +441,21 @@ int main (int argc, char ** argv)
     }
 
     bool shamir = (c == 0.0);
-    std::vector<int> ord(Nk);
-    for (int j = 0; j < Nk; j++) ord[j] = j;
+    std::vector<int> ord(Nw);
+    for (int j = 0; j < Nw; j++) ord[j] = j;
     std::sort(ord.begin(), ord.end(), [&](int i, int j) { return wAbs[i] < wAbs[j]; });
 
-    std::vector<LatticeFermionD> Mw(Nk, LatticeFermionD(FGrid)), PVw(Nk, LatticeFermionD(FGrid));
-    for (int j = 0; j < Nk; j++) {
+    std::vector<LatticeFermionD> Mw(Nw, LatticeFermionD(FGrid)), PVw(Nw, LatticeFermionD(FGrid));
+    for (int j = 0; j < Nw; j++) {
       w[ord[j]] = w[ord[j]] * (1.0 / std::sqrt(norm2(w[ord[j]])));
       Ddwf.M(w[ord[j]], Mw[j]);
       Dpv.M (w[ord[j]], PVw[j]);
     }
 
     auto toStd = [](ComplexD z) { return std::complex<double>(real(z), imag(z)); };
-    Eigen::MatrixXcd g(Nk,Nk), a(Nk,Nk), b_(Nk,Nk), d(Nk,Nk), ag(Nk,Nk), bg(Nk,Nk);
-    for (int j = 0; j < Nk; j++) {
-      for (int i = 0; i < Nk; i++) {
+    Eigen::MatrixXcd g(Nw,Nw), a(Nw,Nw), b_(Nw,Nw), d(Nw,Nw), ag(Nw,Nw), bg(Nw,Nw);
+    for (int j = 0; j < Nw; j++) {
+      for (int i = 0; i < Nw; i++) {
         g (i,j) = toStd(innerProduct(w[ord[i]], w[ord[j]]));
         a (i,j) = toStd(innerProduct(PVw[i], Mw[j]));
         b_(i,j) = toStd(innerProduct(PVw[i], PVw[j]));
@@ -415,9 +463,9 @@ int main (int argc, char ** argv)
       }
       if (shamir) {
         G5R5(tmp, Mw[j]);
-        for (int i = 0; i < Nk; i++) ag(i,j) = toStd(innerProduct(w[ord[i]], tmp));
+        for (int i = 0; i < Nw; i++) ag(i,j) = toStd(innerProduct(w[ord[i]], tmp));
         G5R5(tmp, PVw[j]);
-        for (int i = 0; i < Nk; i++) bg(i,j) = toStd(innerProduct(w[ord[i]], tmp));
+        for (int i = 0; i < Nw; i++) bg(i,j) = toStd(innerProduct(w[ord[i]], tmp));
       }
     }
     if (shamir) {
@@ -431,13 +479,13 @@ int main (int argc, char ** argv)
       std::string name = (ver == 0) ? "PVdag" : "Gamma5";
       const Eigen::MatrixXcd &lhs = (ver == 0) ? a  : ag;
       const Eigen::MatrixXcd &rhs = (ver == 0) ? b_ : bg;
-      for (int k = 1; k <= Nk; k++) {
+      for (int k = 1; k <= Nw; k++) {
         Eigen::MatrixXcd ak = a.topLeftCorner(k,k), bk = b_.topLeftCorner(k,k), dk = d.topLeftCorner(k,k);
         Eigen::MatrixXcd wk = dk - ak - ak.adjoint() + bk;             // <(M-PV) w_i, (M-PV) w_j>
         Eigen::VectorXcd zeta;
         Eigen::MatrixXcd cc;
         solveGEVP(lhs.topLeftCorner(k,k), rhs.topLeftCorner(k,k), g.topLeftCorner(k,k), zeta, cc);
-        if (k == Nk) std::cout << GridLogMessage << "GEVP " << tag << name << " basis " << k << " kept " << zeta.size() << std::endl;
+        if (k == Nw) std::cout << GridLogMessage << "GEVP " << tag << name << " basis " << k << " kept " << zeta.size() << std::endl;
         for (int n = 0; n < (int)zeta.size(); n++) {
           Eigen::VectorXcd x = cc.col(n);
           std::complex<double> z = zeta(n);
@@ -453,7 +501,7 @@ int main (int argc, char ** argv)
             if (near < 0 || r < dist) { near = i; dist = r; }
           }
           sgevp << name << " " << k << " " << n << " " << z << " " << resid << " " << bulk << " " << near << " " << dist << "\n";
-          if (k == Nk) std::cout << GridLogMessage << "GEVP " << tag << name << " " << n << " zeta " << z << " resid " << resid
+          if (k == Nw) std::cout << GridLogMessage << "GEVP " << tag << name << " " << n << " zeta " << z << " resid " << resid
                                  << " bulk " << bulk << " nearest mu_" << near << " rel dist " << dist << std::endl;
         }
       }
@@ -469,6 +517,7 @@ int main (int argc, char ** argv)
     std::ofstream f1(runDir + "/PVdagM_evec_diag.txt"); f1 << sdag.str(); f1.close();
     std::ofstream f2(runDir + "/PVinvM_evec_diag.txt"); f2 << sinv.str(); f2.close();
     std::ofstream f3(runDir + "/evec_overlaps.txt");    f3 << sovl.str(); f3.close();
+    std::ofstream f7(runDir + "/PVinvM_span.txt");      f7 << sspan.str(); f7.close();
     std::ofstream f4(runDir + "/D_mass_fit.txt");       f4 << smass.str(); f4.close();
     if (!pvMass.empty() || !pvM5.empty()) {
       std::ofstream f5(runDir + "/PV_scan.txt");        f5 << sscan.str(); f5.close();
