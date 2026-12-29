@@ -50,6 +50,8 @@
       ${runDir}/PVinvM_evec_diag.txt = `$i $mu $resid $bulk $q $rho` per line.
       ${runDir}/evec_overlaps.txt    = Nk x Nw matrix O_ij, row i = v_i, column j = w_j.
       ${runDir}/PVinvM_span.txt      = `$j $lambda $s` per line, after `# span of $n converged v_i`.
+      ${runDir}/evec_products.txt    = `G $i $k $re $im`, G_ik = <v_i, v_k>, and `X $i $j $re $im`, X_ij = <v_i, w_j>, all
+                                       vectors normalized: the weight of w_j in the span of any subset of the v_i.
       ${runDir}/D_mass_fit.txt       = `$i $mu $muresid $mopt $resid_at_m $resid_at_mopt` per line,
                                        then `# pooled $n $mopt $rms_at_m $rms_at_mopt`.
       ${runDir}/PV_scan.txt          = `$mass_s $M5_s $n $alpha $rms_resid $min_resid $max_resid`
@@ -222,11 +224,12 @@ int main (int argc, char ** argv)
   loadSubspace(v, evecDir + "/PVinvM_evecs");
 
   LatticeFermionD Mx(FGrid), PVx(FGrid), tmp(FGrid);
-  std::ostringstream sdag, sinv, sovl, sspan, smass, sscan;
+  std::ostringstream sdag, sinv, sovl, sspan, sprod, smass, sscan;
   sdag  << std::setprecision(16);
   sinv  << std::setprecision(16);
   sovl  << std::setprecision(16);
   sspan << std::setprecision(16);
+  sprod << std::setprecision(16);
   smass << std::setprecision(16);
   sscan << std::setprecision(16);
   std::vector<ComplexD> mu(Nk);
@@ -375,6 +378,25 @@ int main (int argc, char ** argv)
   }
 
   //////////////////////////////////////////////////////////////////////
+  // The same with phases, and the Gram matrix of the v_i
+  //////////////////////////////////////////////////////////////////////
+  {
+    std::vector<RealD> nv(Nk), nw(Nw);
+    for (int i = 0; i < Nk; i++) nv[i] = std::sqrt(norm2(v[i]));
+    for (int j = 0; j < Nw; j++) nw[j] = std::sqrt(norm2(w[j]));
+    for (int i = 0; i < Nk; i++) {
+      for (int k = 0; k < Nk; k++) {
+        ComplexD z = innerProduct(v[i], v[k]) / (nv[i] * nv[k]);
+        sprod << "G " << i << " " << k << " " << real(z) << " " << imag(z) << "\n";
+      }
+      for (int j = 0; j < Nw; j++) {
+        ComplexD z = innerProduct(v[i], w[j]) / (nv[i] * nw[j]);
+        sprod << "X " << i << " " << j << " " << real(z) << " " << imag(z) << "\n";
+      }
+    }
+  }
+
+  //////////////////////////////////////////////////////////////////////
   // Weight of w_j in the span of the converged v_i, s = x^dag G^{-1} x / |w|^2
   // with G = <v_i, v_k> and x_i = <v_i, w_j>. The v_i are not orthogonal, so
   // this is not the sum of O_ij^2. A w_j that mixes several v_i has a large s
@@ -518,6 +540,7 @@ int main (int argc, char ** argv)
     std::ofstream f2(runDir + "/PVinvM_evec_diag.txt"); f2 << sinv.str(); f2.close();
     std::ofstream f3(runDir + "/evec_overlaps.txt");    f3 << sovl.str(); f3.close();
     std::ofstream f7(runDir + "/PVinvM_span.txt");      f7 << sspan.str(); f7.close();
+    std::ofstream f8(runDir + "/evec_products.txt");    f8 << sprod.str(); f8.close();
     std::ofstream f4(runDir + "/D_mass_fit.txt");       f4 << smass.str(); f4.close();
     if (!pvMass.empty() || !pvM5.empty()) {
       std::ofstream f5(runDir + "/PV_scan.txt");        f5 << sscan.str(); f5.close();
