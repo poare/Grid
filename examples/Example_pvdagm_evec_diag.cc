@@ -28,10 +28,16 @@
     With --refine n it is repeated after each of n steps w_j -> (PV^dag M)^{-1} PV^dag PV w_j = M^{-1} PV w_j,
     which is inverse iteration for PV^{-1} M: one solve per vector per step, by CG on M^dag M.
 
+    With --pvinv, also the expectation value of PV^{-1} M in each w_j, one PV solve per vector:
+      e_j      = <w, PV^{-1} M w> / <w, w>  = lambda_j <w, (PV^\dag PV)^{-1} w> / <w, w>
+      spread_j = |PV^{-1} M w - e_j w| / |w|          (0 iff w is an eigenvector of PV^{-1} M)
+    e_j is an eigenvalue of PV^{-1} M if w is one of its eigenvectors, and 1 if w is an eigenvector of PV^\dag PV.
+    By the second form e_j / lambda_j is real, which checks the solve.
+
     Usage :
       $ ./Example_pvdagm_evec_diag <Nk> <inFile> <runDir> --grid Lx.Ly.Lz.Lt --mpi ... [--Ls 16] [--mass 0.1]
             [--M5 1.8] [--b 1.5] [--c 0.5] [--evecDir <dir>] [--pvdagDir <dir>] [--Nw <n>] [--pv-mass 0.8,1.0,1.2] [--pv-M5 1.6,1.8,2.0]
-            [--refine 0] [--refine-tol 1e-10]
+            [--refine 0] [--refine-tol 1e-10] [--pvinv]
 
       Nk      = Number of eigenvectors to read from each subspace file (from PVinvM_evecs only, with --Nw).
       inFile  = Gauge configuration to read in (NERSC format).
@@ -44,6 +50,7 @@
       --Nw           = (Optional) number of w_j to read from PVdagM_evecs. Default Nk.
       --refine       = (Optional) number of refinement steps of the GEVP basis. Default 0, no solves.
       --refine-tol   = (Optional) CG tolerance of the refinement solves, on the M^dag M residual.
+      --pvinv        = (Optional) compute e_j and spread_j. Default no solves.
 
     Output:
       ${runDir}/PVdagM_evec_diag.txt = `$j $lambda $resid $bulk $q` per line.
@@ -56,6 +63,7 @@
                                        then `# pooled $n $mopt $rms_at_m $rms_at_mopt`.
       ${runDir}/PV_scan.txt          = `$mass_s $M5_s $n $alpha $rms_resid $min_resid $max_resid`
                                        per scanned PV_s (only with --pv-mass or --pv-M5).
+      ${runDir}/PVinvM_expect.txt    = `$j $lambda $e $spread` per line (only with --pvinv).
       ${runDir}/gevp.txt             = `$version $k $n $zeta $resid $bulk $i $dist` per line: n-th
                                        solution psi in the span of the k lowest w_j,
                                        resid = |M psi - zeta PV psi| / |PV psi|, bulk as above, i the
@@ -182,6 +190,8 @@ int main (int argc, char ** argv)
     GridCmdOptionFloat(arg,refineTol);
   }
 
+  bool doPVinv = GridCmdOptionExists(argv,argv+argc,"--pvinv");   // expectation value of PV^{-1} M in each w_j
+
   // PV mass and PV M5 values to scan (comma separated); each with the other at its default
   std::vector<RealD> pvMass, pvM5;
   if (GridCmdOptionExists(argv,argv+argc,"--pv-mass")) {
@@ -254,6 +264,30 @@ int main (int argc, char ** argv)
     std::cout << GridLogMessage << "PVdagM w_" << j << " lambda " << lambda << " resid " << resid
               << " bulk " << bulk << " q " << q << std::endl;
     sdag << j << " " << lambda << " " << resid << " " << bulk << " " << q << "\n";
+  }
+
+  //////////////////////////////////////////////////////////////////////
+  // Expectation value of PV^{-1} M in each w_j, one PV solve per vector
+  //////////////////////////////////////////////////////////////////////
+  std::ostringstream sexp;
+  sexp << std::setprecision(16);
+  if (doPVinv) {
+    typedef SchurRedBlackDiagTwoSolve<LatticeFermionD>              SchurSolver_t;
+    typedef PauliVillarsSolverRBprec<LatticeFermionD,SchurSolver_t> PVinverter_t;
+    ConjugateGradient<LatticeFermionD> PVCG(1.0e-10,10000);
+    SchurSolver_t PVSchur(PVCG);
+    PVinverter_t  PVinv(PVSchur);
+    for (int j = 0; j < Nw; j++) {
+      RealD    nw     = norm2(w[j]);
+      Ddwf.M(w[j], Mx);
+      tmp = Zero();
+      PVinv(Dpv, Mx, tmp);                                // PV^{-1} M w
+      ComplexD e      = innerProduct(w[j], tmp) / nw;
+      RealD    spread = std::sqrt(norm2(tmp - e * w[j]) / nw);
+      std::cout << GridLogMessage << "PVdagM w_" << j << " lambda " << wLam[j] << " <PVinvM> " << e
+                << " abs " << abs(e) << " spread " << spread << " e/lambda " << e / wLam[j] << std::endl;
+      sexp << j << " " << wLam[j] << " " << e << " " << spread << "\n";
+    }
   }
 
   //////////////////////////////////////////////////////////////////////
@@ -544,6 +578,9 @@ int main (int argc, char ** argv)
     std::ofstream f4(runDir + "/D_mass_fit.txt");       f4 << smass.str(); f4.close();
     if (!pvMass.empty() || !pvM5.empty()) {
       std::ofstream f5(runDir + "/PV_scan.txt");        f5 << sscan.str(); f5.close();
+    }
+    if (doPVinv) {
+      std::ofstream f9(runDir + "/PVinvM_expect.txt");  f9 << sexp.str(); f9.close();
     }
     std::cout << GridLogMessage << "Wrote diagnostics to " << runDir << std::endl;
   }
